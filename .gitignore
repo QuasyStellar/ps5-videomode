@@ -1,0 +1,8 @@
+.DS_Store
+*.o
+*.obj
+*.elf
+*.bin
+*.a
+/build/
+/sdk
