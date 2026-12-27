@@ -9,7 +9,7 @@ CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -Wl,--build-id=none
 
 all: $(ELF)
 
-$(ELF): main.c fixes.c web.c ../avweb/webcore.c ../avweb/page.c ../avsel/avseld.c ../avsel/avsel.c ../avsel/edid.c ../avsel/edid.h
+$(ELF): main.c fixes.c web.c ../avweb/webcore.c ../avweb/page.c ../avsel/avseld.c ../avsel/patches.c ../avsel/avsel.c ../avsel/edid.c ../avsel/edid.h
 	$(CC) $(CFLAGS) -I../avsel -o $@ main.c fixes.c web.c ../avweb/webcore.c ../avweb/page.c ../avsel/edid.c -lSceRegMgr -lSceVideoOut -lSceAppInstUtil -lSceUserService -lSceSystemService -lSceIpmi -lpthread
 
 clean:

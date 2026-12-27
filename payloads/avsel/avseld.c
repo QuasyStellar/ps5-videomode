@@ -1,6 +1,4 @@
-/* avseld: daemon on TCP 9094. Reuses the avsel engine (avsel.c is included,
- * its main renamed). One apply at a time; a successful apply arms a 20 s
- * rollback that `keep` cancels. Protocol: see README. Log: /data/avseld.log */
+/* avseld: daemon on TCP 9094, reuses the avsel engine. Log: /data/avseld.log */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -22,9 +20,59 @@
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
 
-#define main avsel_one_shot_main
+/* ps5-payload-sdk kernel_copyin/kernel_copyout share a global pipe/rw_pair in
+ * libkernel: concurrent calls from several threads corrupt each other's data
+ * (garbage cfg reads, wrong write targets -> panics). Serialize them. */
+static pthread_mutex_t g_kio_mx = PTHREAD_MUTEX_INITIALIZER;
+static int32_t km_copyin(const void *u, intptr_t k, size_t n) {
+    pthread_mutex_lock(&g_kio_mx);
+    int32_t r = kernel_copyin(u, k, n);
+    pthread_mutex_unlock(&g_kio_mx);
+    return r;
+}
+static int32_t km_copyout(intptr_t k, void *u, size_t n) {
+    pthread_mutex_lock(&g_kio_mx);
+    int32_t r = kernel_copyout(k, u, n);
+    pthread_mutex_unlock(&g_kio_mx);
+    return r;
+}
+static uint32_t km_fwver(void) {
+    pthread_mutex_lock(&g_kio_mx);
+    uint32_t r = kernel_get_fw_version();
+    pthread_mutex_unlock(&g_kio_mx);
+    return r;
+}
+static uint64_t km_get_proc(int pid) {
+    pthread_mutex_lock(&g_kio_mx);
+    uint64_t r = (uint64_t)kernel_get_proc(pid);
+    pthread_mutex_unlock(&g_kio_mx);
+    return r;
+}
+static int km_dlh(pid_t pid, const char *name, uint32_t *h) {
+    pthread_mutex_lock(&g_kio_mx);
+    int r = kernel_dynlib_handle(pid, name, h);
+    pthread_mutex_unlock(&g_kio_mx);
+    return r;
+}
+static intptr_t km_dlmap(pid_t pid, uint32_t h) {
+    pthread_mutex_lock(&g_kio_mx);
+    intptr_t r = kernel_dynlib_mapbase_addr(pid, h);
+    pthread_mutex_unlock(&g_kio_mx);
+    return r;
+}
+#define kernel_copyin km_copyin
+#define kernel_copyout km_copyout
+#define kernel_get_fw_version km_fwver
+#define kernel_get_proc km_get_proc
+#define kernel_dynlib_handle km_dlh
+#define kernel_dynlib_mapbase_addr km_dlmap
+
+/* Firmware profile table; the rest of patches.c is included below. */
+#define AVSEL_PROFILE_ONLY
+#include "patches.c"
+#undef AVSEL_PROFILE_ONLY
+
 #include "avsel.c"
-#undef main
 
 typedef struct { char _pad[45]; char message[3075]; } notify_req_t;
 int sceKernelSendNotificationRequest(int, notify_req_t *, size_t, int);
@@ -39,7 +87,6 @@ static void notify_ps5(const char *msg) {
 #define DPORT        9094
 #define DLOG_PATH    "/data/avseld.log"
 #define AUTOLOAD_PATH "/data/av_autoload"
-#define SIDE_TABLE   0x1717760ULL   /* side_table[mode_id], u32, vblank-2/-4 */
 
 enum {
     E_OK = 0, E_ARG, E_EDID, E_TMDS, E_NOT_ADVERTISED, E_UNSUPPORTED,
@@ -79,11 +126,12 @@ static void edid_retry(void) {
     pthread_mutex_unlock(&g_eimx);
     dlog("edid: retry ok (%s tmds=%u)", e.name, e.max_tmds_mhz);
 }
-static pthread_mutex_t g_logmx = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_busy;
 static volatile sig_atomic_t g_stop;
 static int g_wake[2] = { -1, -1 };
 static int g_srv = -1;
+static volatile int g_clients;
+#define MAX_CLIENTS 8
 static pthread_t g_listener;
 
 static void server_request_stop(void);
@@ -98,6 +146,9 @@ static void dlog(const char *fmt, ...) {
     va_end(ap);
     if (n <= 0) return;
     if (n >= (int)sizeof b) n = (int)sizeof b - 1;
+    if (n >= (int)sizeof b - 1) n = (int)sizeof b - 1;
+    b[n++] = '\n';
+    b[n] = '\0';
     klog_puts(b);
     pthread_mutex_lock(&g_logmx);
     if (g_log >= 0) { (void)write(g_log, b, (size_t)n); fsync(g_log); }
@@ -105,7 +156,6 @@ static void dlog(const char *fmt, ...) {
 }
 
 
-/* ---- socket helpers ---- */
 static int send_all(int fd, const char *p, size_t n) {
     while (n) {
         ssize_t w = write(fd, p, n);
@@ -129,7 +179,7 @@ static void sendf(int fd, const char *fmt, ...) {
 }
 
 static int read_line(int fd, char *buf, int cap) {
-    int n = 0;
+    int n = 0, over = 0;
     for (;;) {
         char c;
         ssize_t r = read(fd, &c, 1);
@@ -137,13 +187,13 @@ static int read_line(int fd, char *buf, int cap) {
         if (c == '\n') break;
         if (c == '\r') continue;
         if (n < cap - 1) buf[n++] = c;
+        else over = 1;
     }
     while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '\t')) n--;
     buf[n] = '\0';
-    return n;
+    return over ? -2 : n;
 }
 
-/* ---- strict spec lookup (no default fallback) ---- */
 static int parse_hex_u32(const char **pp, uint32_t *out) {
     const char *p = *pp;
     uint32_t v = 0;
@@ -166,9 +216,11 @@ static int parse_hex_u32(const char **pp, uint32_t *out) {
     return 0;
 }
 
-/* Parses "WxH@F[ force][ rb][ cvt][ mode=0xNN]". why: 1=malformed, 2=no such row. */
+/* Parses "WxH@F[ force][ rb][ cvt][ mode=0xNN]"; *why: 1=malformed, 2=no such row. */
 static const target_t *lookup_spec(const char *s, int *out_force, target_t *out, int *why) {
     const char *p = s;
+    const struct fw_patch_profile *prof;
+    target_t rows[N_TARGETS];
     uint32_t w = 0, h = 0, want_slot = 0;
     float f = 0.0f;
     int force = 0, rb = 0, cvt = 0, has_slot = 0;
@@ -180,7 +232,7 @@ static const target_t *lookup_spec(const char *s, int *out_force, target_t *out,
     if (parse_u32(&p, &h) != 0 || *p != '@') { *why = 1; return 0; }
     p++;
     if (parse_float(&p, &f) != 0) { *why = 1; return 0; }
-    if (!(f >= 1.0f) || f > 500.0f) { *why = 1; return 0; }
+    if (!(f >= 15.0f) || f > 240.0f) { *why = 1; return 0; }
     for (;;) {
         while (*p == ' ' || *p == '\t') p++;
         if (!*p) break;
@@ -194,14 +246,19 @@ static const target_t *lookup_spec(const char *s, int *out_force, target_t *out,
         }
         else { *why = 1; return 0; }
     }
+    prof = patch_profile();
+    if (!prof) return 0;
+    for (int k = 0; k < N_TARGETS; k++)
+        if (target_get(prof, k, &rows[k]) != 0) return 0;
     for (int k = 0; k < N_TARGETS; k++) {
-        const target_t *t = &g_targets[k];
+        const target_t *t = &rows[k];
         float d = f - t->f;
         if (d < 0.0f) d = -d;
         if (t->w == w && t->h == h && d < 0.02f &&
-            t->cvt_rb == rb && t->cvt_time == cvt &&
             (!has_slot || t->slot == want_slot)) {
             *out = *t;
+            out->cvt_rb = rb; out->cvt_time = cvt;
+            out->slot_fixed = has_slot;
             *out_force = force || t->force_implied;
             return out;
         }
@@ -211,9 +268,8 @@ static const target_t *lookup_spec(const char *s, int *out_force, target_t *out,
         const target_t *synth = 0;
         const target_t *plain = 0;
         for (int k = 0; k < N_TARGETS; k++) {
-            const target_t *t = &g_targets[k];
+            const target_t *t = &rows[k];
             if (t->w != w || t->h != h || t->blob || !t->src_id) continue;
-            if (t->cvt_rb != rb || t->cvt_time != cvt) continue;
             if (has_slot && t->slot != want_slot) continue;
             if (t->synth) {
                 if (!synth || (t->src_id == t->slot && synth->src_id != synth->slot))
@@ -227,24 +283,58 @@ static const target_t *lookup_spec(const char *s, int *out_force, target_t *out,
             if (base) {
                 *out = *base;
                 out->f = f;
+                out->cvt_rb = rb; out->cvt_time = cvt;
                 out->force_implied = 0;
+                out->slot_fixed = has_slot;
                 *out_force = force;
                 return out;
             }
         }
     }
+    if (w >= 400u && w <= 7680u && h >= 300u && h <= 4320u) {
+        const target_t *base = 0;
+        uint32_t best = 0;
+        for (int k = 0; k < N_TARGETS; k++) {
+            const target_t *t = &rows[k];
+            uint32_t d;
+            if (t->blob || !t->src_id) continue;
+            if (has_slot && t->slot != want_slot) continue;
+            d = t->h > h ? t->h - h : h - t->h;
+            if (!base || d < best) { base = t; best = d; }
+        }
+        if (base) {
+            *out = *base;
+            out->w = w; out->h = h; out->f = f;
+            out->cvt_rb = rb; out->cvt_time = cvt;
+            out->force_implied = 0;
+            out->custom = 1;
+            out->slot_fixed = has_slot;
+            *out_force = force;
+            return out;
+        }
+    }
     return 0;
 }
 
-static int mode_matches(uint32_t mode, uint32_t slot) {
-    if (mode == slot) return 1;
-    if (slot == 0x43u && mode == 0x44u) return 1;   /* 1440p DCE alias */
-    if (slot == 0x08u && mode == 0x09u) return 1;   /* 1080p DCE alias */
+
+/* TMDS budget in kHz; 2160p with HDMI 2.1 FRL (Max_FRL_Rate>=4) may use FRL pixel clock up to 4K120. */
+static uint32_t pclk_budget_khz(const struct edid_info *ei, const target_t *t) {
+    uint32_t b = ei->max_tmds_mhz * 1000u;
+    if ((t->h >= 2160u || t->custom) && ei->hf_vsdb && ei->hf_max_rate >= 4u && b < 1200000u) b = 1200000u;
+    return b;
+}
+
+static int edid_has_mode(const struct edid_info *ei, uint32_t w, uint32_t h, float f) {
+    if (!ei->valid) return 0;
+    for (int i = 0; i < ei->n_modes; i++) {
+        const struct edid_mode *m = &ei->modes[i];
+        float d = m->refresh - f;
+        if (d < 0.0f) d = -d;
+        if (m->hactive == w && m->vactive == h && d <= 0.1f) return 1;
+    }
     return 0;
 }
 
-
-/* ---- config persist with a result code ---- */
 static int daemon_conf_save(const target_t *t, int force) {
     lb_t l;
     uint32_t fi = (uint32_t)(t->f * 100.0f + 0.5f);
@@ -261,6 +351,14 @@ static int daemon_conf_save(const target_t *t, int force) {
         lb_dec(&l, fr);
     }
     if (force) { lb_ch(&l, ' '); lb_s(&l, "force"); }
+    if (t->cvt_rb) { lb_ch(&l, ' '); lb_s(&l, "rb"); }
+    if (t->cvt_time) { lb_ch(&l, ' '); lb_s(&l, "cvt"); }
+    if (t->slot_fixed) {
+        static const char hx[] = "0123456789abcdef";
+        lb_s(&l, " mode=0x");
+        lb_ch(&l, hx[(t->slot >> 4) & 0xf]);
+        lb_ch(&l, hx[t->slot & 0xf]);
+    }
     lb_ch(&l, '\n');
     memcpy(tmp, l.b, l.n);
 
@@ -274,11 +372,13 @@ static int daemon_conf_save(const target_t *t, int force) {
     return 0;
 }
 
-/* ---- apply pipeline (same as avsel one-shot) ---- */
+#include "patches.c"
+
 static int daemon_apply(const target_t *t, int forced, int save_conf) {
+    const struct fw_patch_profile *prof;
     struct edid_info ei;
-    uint8_t src[ENTRY_LEN], ent[ENTRY_LEN];
-    uint8_t bak_k[ENTRY_LEN], bak_a[ENTRY_LEN], got[ENTRY_LEN];
+    uint8_t src[ENTRY_MAX], ent[ENTRY_MAX];
+    uint8_t bak_k[ENTRY_MAX], bak_a[ENTRY_MAX], got[ENTRY_MAX];
     uint64_t kslot_va, aslot_va, side_va = 0;
     uint32_t htot, vtot, tmds_check, src_p0, src_p54, src_p58, used_src = 0;
     uint32_t side_old = 0;
@@ -288,20 +388,29 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
     float cur_refresh = 0.0f, last_refresh = 0.0f;
     int enum_prev, enum_other, rc, set_rc, pass = 0;
     int other_changed = 0, retried = 0;
-    int hact, vact;
+    int hact, vact, elen;
+
+    prof = patch_profile();
+    if (!prof) {
+        dlog("apply: no firmware profile for fw=0x%08x, skip kernel/AvControl patches",
+             kernel_get_fw_version());
+        return E_UNSUPPORTED;
+    }
+    if (prof->entry_len == 0 || prof->entry_len > ENTRY_MAX) return E_UNSUPPORTED;
+    elen = (int)prof->entry_len;
 
     edid_retry();
     pthread_mutex_lock(&g_eimx);
     ei = g_ei;
     pthread_mutex_unlock(&g_eimx);
-    if (!ei.valid || !ei.max_tmds_mhz) return E_EDID;
+    if (!ei.valid || (!ei.max_tmds_mhz && !ei.hf_vsdb)) return E_EDID;
 
     if (    cfg_get(&cur_mode, &cur_pclk, &cur_refresh) != 0) return E_KERNEL;
     enum_prev = mode_to_enum(cur_mode);
     if (enum_prev < 0) {
         /* Unknown mode id (e.g. 2160p): the registry keeps the live enum. */
         int v = -1;
-        if (sceRegMgrGetInt(REG_VIDEOOUT, &v) == 0 && v >= 0 && v != 19) enum_prev = v;
+        if (sceRegMgrGetInt(prof->reg_videoout, &v) == 0 && v >= 0 && v != 19) enum_prev = v;
     }
     if (enum_prev < 0) return E_APPLY;
 
@@ -310,7 +419,12 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
     vact = (int)rd32(src, 0x1C) - (int)rd32(src, 0x20);
     htot = rd32(src, 0x04) + 1;
     vtot = rd32(src, 0x18) + 1;
-    if (hact != (int)t->w || vact != (int)t->h || !htot || !vtot) return E_UNSUPPORTED;
+    if (((!t->custom && (hact != (int)t->w || vact != (int)t->h))) || !htot || !vtot) {
+        dlog("apply: timing mismatch hact=%d vact=%d want=%ux%u used_src=0x%x src0=%08x %08x %08x %08x",
+             hact, vact, (unsigned)t->w, (unsigned)t->h, used_src,
+             rd32(src,0), rd32(src,4), rd32(src,8), rd32(src,0xc));
+        return E_UNSUPPORTED;
+    }
 
     int use_edid_timing = 0;
     uint32_t edid_hfp = 0, edid_hsw = 0, edid_hbp = 0, edid_vfp = 0, edid_vsw = 0, edid_vbp = 0;
@@ -337,22 +451,55 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
         }
     }
     if (!use_edid_timing) {
-        if (t->cvt_rb) {
+        if (t->custom) {
+            double tb = 0.000460;
+            double v;
             htot = t->w + 160u;
-            vtot = t->h + 23u;
+            if (htot < 601u) htot = 601u;
+            if (t->cvt_time) {
+                uint32_t vt0 = rd32(src, 0x18) + 1;
+                uint32_t va0 = rd32(src, 0x1C) - rd32(src, 0x20);
+                float fs = rdf32(src, 0x2C);
+                if (vt0 > va0 && fs > 1.0f)
+                    tb = (double)(vt0 - va0) / ((double)fs * (double)vt0);
+            }
+            v = (double)t->h / (1.0 - tb * (double)t->f);
+            vtot = (uint32_t)v;
+            if ((double)vtot < v) vtot++;
+            if (vtot < t->h + 16u) vtot = t->h + 16u;
+        } else if (t->cvt_rb) {
+            double v;
+            htot = t->w + 160u;
+            v = (double)t->h / (1.0 - 0.000460 * (double)t->f);
+            vtot = (uint32_t)v;
+            if ((double)vtot < v) vtot++;
+            if (vtot < t->h + 16u) vtot = t->h + 16u;
         } else if (t->cvt_time) {
             uint32_t vtot_base = rd32(src, 0x18) + 1;
             uint32_t vact_base = rd32(src, 0x1C) - rd32(src, 0x20);
-            double t60 = (double)(vtot_base - vact_base) / (60.0 * (double)vtot_base);
+            float fsrc = rdf32(src, 0x2C);
+            double t60 = (double)(vtot_base - vact_base) /
+                         ((fsrc > 1.0f ? (double)fsrc : 60.0) * (double)vtot_base);
             double den = 1.0 - t60 * (double)t->f;
             double v = (double)t->h / den;
             vtot = (uint32_t)v;
             if ((double)vtot < v) vtot++;
+        } else if (!edid_has_mode(&ei, t->w, t->h, t->f)) {
+            /* Non-EDID refresh: keep the source slot's pixel clock/horizontal
+             * timing (known-good link rate) and scale vtotal instead of hsync. */
+            uint32_t spclk = rd32(src, 0x54);
+            float sf = rdf32(src, 0x2C);
+            if (spclk && sf > 1.0f && t->f <= sf &&
+                (double)spclk <= (double)pclk_budget_khz(&ei, t) + 0.5) {
+                double vv = (double)spclk * 1000.0 / ((double)htot * (double)t->f);
+                uint32_t v = (uint32_t)(vv + 0.5);
+                if (v >= t->h + 16u && v <= 5001u && t->w <= htot - 11u) vtot = v;
+            }
         }
         tmds_check = (uint32_t)((double)htot * (double)vtot * (double)t->f / 1000.0 + 0.5);
     }
 
-    if (tmds_check > ei.max_tmds_mhz * 1000u && !forced) return E_TMDS;
+    if (tmds_check > pclk_budget_khz(&ei, t) && !forced) return E_TMDS;
     if (!(t->f >= (float)ei.range_min_v && t->f <= (float)ei.range_max_v) && !forced)
         return E_NOT_ADVERTISED;
 
@@ -367,19 +514,19 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
             return E_KERNEL;
     }
 
-    kslot_va = g_ktext + KERNEL_MODETAB + (uint64_t)t->slot * ENTRY_LEN;
-    aslot_va = AV_MODETAB + (uint64_t)t->slot * ENTRY_LEN;
+    kslot_va = g_ktext + prof->kernel_modetab_rva + (uint64_t)t->slot * (uint64_t)elen;
+    aslot_va = prof->av_modetab_va + (uint64_t)t->slot * (uint64_t)elen;
 
-    if (read_kernel_entry(kslot_va, bak_k, ENTRY_LEN) != 0 ||
-        read_user_range(g_ucr3, aslot_va, bak_a, ENTRY_LEN) != 0)
+    if (read_kernel_entry(kslot_va, bak_k, elen) != 0 ||
+        read_user_range(g_ucr3, aslot_va, bak_a, elen) != 0)
         return E_KERNEL;
     if (t->synth) {
-        side_va = g_ktext + SIDE_TABLE + (uint64_t)t->slot * 4u;
+        side_va = g_ktext + prof->side_table_rva + (uint64_t)t->slot * 4u;
         side_saved = read_kernel_entry(side_va, (uint8_t *)&side_old, 4) == 0;
         if (!side_saved) dlog("side_table read FAIL slot=0x%02x", (unsigned)t->slot);
     }
 
-    memcpy(ent, src, ENTRY_LEN);
+    memcpy(ent, src, (size_t)elen);
     if (t->synth) {
         uint32_t p54, p58, p0;
         uint32_t hfp, hsw, hbp, vfp, vsw, vbp;
@@ -389,6 +536,10 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
             vfp = edid_vfp; vsw = edid_vsw; vbp = edid_vbp;
         } else if (t->cvt_rb) {
             hfp = 48u; hsw = 32u; hbp = 80u; vfp = 6u; vsw = 8u;
+            vbp = vtot > t->h + vfp + vsw ? vtot - t->h - vfp - vsw : 0u;
+        } else if (t->custom) {
+            hfp = 48u; hsw = 32u; hbp = 80u; vfp = 3u;
+            vsw = (t->w * 9u == t->h * 16u) ? 5u : (t->w * 10u == t->h * 16u) ? 6u : 10u;
             vbp = vtot > t->h + vfp + vsw ? vtot - t->h - vfp - vsw : 0u;
         } else {
             uint32_t hb_hs = rd32(src, 0x0C);
@@ -404,18 +555,33 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
         }
         /* Below 340 MHz the HDMI bridge re-times 1440p to 2720x1481 itself, so
          * write that geometry and vary only the pixel clock. */
-        if (t->w == 2560u && t->h == 1440u &&
+        if (!t->custom && t->w == 2560u && t->h == 1440u &&
             (uint32_t)((double)htot * (double)vtot * (double)t->f / 1000.0 + 0.5) < 340000u) {
             htot = 2720u; vtot = 1481u;
             hfp = 48u; hsw = 32u; hbp = 80u;
             vfp = 3u; vsw = 5u; vbp = 33u;
             tmds_check = (uint32_t)((double)htot * (double)vtot * (double)t->f / 1000.0 + 0.5);
         }
-        if (tmds_check > ei.max_tmds_mhz * 1000u && !forced) return E_TMDS;
+        if (tmds_check > pclk_budget_khz(&ei, t) && !forced) return E_TMDS;
         p54 = tmds_check;
         p58 = p54 * 10u;
         unit10 = p0_is_10khz(src);
-        p0 = unit10 ? p54 / 10u : p54;
+        p0 = unit10 ? (p54 + 5u) / 10u : p54;
+        {
+            uint32_t r50 = (uint32_t)((double)t->f * 50.0 + 0.5);
+            uint32_t vb = vbp + vsw;
+            int bad = htot < 601u || htot > 12001u || vtot < 401u || vtot > 5001u ||
+                      t->w < 400u || t->w > htot - 11u || t->h < 300u || t->h > vtot - 11u ||
+                      vb < 10u || vb > (vtot - 1u) / 2u ||
+                      r50 < 750u || r50 > 12000u || p0 < 2000u || p0 > 2560000u;
+            if (bad) {
+                dlog("apply: timing out of range %ux%u@%.2f htot=%u vtot=%u vb=%u p0=%u r50=%u",
+                     (unsigned)t->w, (unsigned)t->h, (double)t->f,
+                     (unsigned)htot, (unsigned)vtot, (unsigned)vb,
+                     (unsigned)p0, (unsigned)r50);
+                return E_UNSUPPORTED;
+            }
+        }
         wr32(ent, 0x04, htot - 1u);
         wr32(ent, 0x08, htot - hfp);
         wr32(ent, 0x0C, hbp + hsw);
@@ -442,38 +608,38 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
         if (d > 0.001f) wrf32(ent, 0x2C, t->f);
     }
 
-    if (write_kernel_entry("kernel", kslot_va, ent, ENTRY_LEN) != 0) {
-        (void)write_kernel_entry("kernel_undo", kslot_va, bak_k, ENTRY_LEN);
+    if (write_kernel_entry("kernel", kslot_va, ent, elen) != 0) {
+        (void)write_kernel_entry("kernel_undo", kslot_va, bak_k, elen);
         return E_KERNEL;
     }
-    if (write_user_range("av", g_ucr3, aslot_va, ent, ENTRY_LEN) != 0) {
-        (void)write_kernel_entry("kernel_undo", kslot_va, bak_k, ENTRY_LEN);
-        return E_KERNEL;
-    }
-    memset(got, 0, sizeof got);
-    if (read_kernel_entry(kslot_va, got, ENTRY_LEN) != 0 || memcmp(got, ent, ENTRY_LEN) != 0) {
-        (void)write_kernel_entry("kernel_undo", kslot_va, bak_k, ENTRY_LEN);
-        (void)write_user_range("av_undo", g_ucr3, aslot_va, bak_a, ENTRY_LEN);
+    if (write_user_range("av", g_ucr3, aslot_va, ent, elen) != 0) {
+        (void)write_kernel_entry("kernel_undo", kslot_va, bak_k, elen);
+        (void)write_user_range("av_undo", g_ucr3, aslot_va, bak_a, elen);
         return E_KERNEL;
     }
     memset(got, 0, sizeof got);
-    if (read_user_range(g_ucr3, aslot_va, got, ENTRY_LEN) != 0 || memcmp(got, ent, ENTRY_LEN) != 0) {
-        (void)write_kernel_entry("kernel_undo", kslot_va, bak_k, ENTRY_LEN);
-        (void)write_user_range("av_undo", g_ucr3, aslot_va, bak_a, ENTRY_LEN);
+    if (read_kernel_entry(kslot_va, got, elen) != 0 || memcmp(got, ent, (size_t)elen) != 0) {
+        (void)write_kernel_entry("kernel_undo", kslot_va, bak_k, elen);
+        (void)write_user_range("av_undo", g_ucr3, aslot_va, bak_a, elen);
+        return E_KERNEL;
+    }
+    memset(got, 0, sizeof got);
+    if (read_user_range(g_ucr3, aslot_va, got, elen) != 0 || memcmp(got, ent, (size_t)elen) != 0) {
+        (void)write_kernel_entry("kernel_undo", kslot_va, bak_k, elen);
+        (void)write_user_range("av_undo", g_ucr3, aslot_va, bak_a, elen);
         return E_KERNEL;
     }
     if (t->synth && side_saved) {
-        /* side parity selects sync polarity in 0x2c7b10 (A-D even => +H/+V);
-         * shortcut: mixed polarity not representable. A = entry +0x20. */
+        /* OTG timing side value (0x6d8b10 copies it to MMIO[0x5047]); it must
+         * track the new vertical timing, not stay at the old slot value. */
         uint32_t vb = vtot - (uint32_t)t->h;
-        uint32_t side = use_edid_timing ? (edid_vbp + edid_vsw)
-                      : t->cvt_rb ? (6u + 8u)
-                      : rd32(src, 0x20);
+        uint32_t side = rd32(ent, 0x20);
+        if (side < 1u) side = rd32(src, 0x20);
         if (side < 1u) side = 1u;
         if (write_kernel_entry("side", side_va, (uint8_t *)&side, 4) != 0) {
             dlog("side_table write FAIL slot=0x%02x", (unsigned)t->slot);
-            (void)write_kernel_entry("kernel_undo", kslot_va, bak_k, ENTRY_LEN);
-            (void)write_user_range("av_undo", g_ucr3, aslot_va, bak_a, ENTRY_LEN);
+            (void)write_kernel_entry("kernel_undo", kslot_va, bak_k, elen);
+            (void)write_user_range("av_undo", g_ucr3, aslot_va, bak_a, elen);
             return E_KERNEL;
         }
         dlog("side_table[0x%02x]=%u (vblank=%u)", (unsigned)t->slot, side, vb);
@@ -481,8 +647,10 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
     dlog("write: ok, readback ok (slot=0x%02x src=0x%02x pclk=%u refresh=%.6f)",
          (unsigned)t->slot, (unsigned)used_src, tmds_check, (double)t->f);
 
-    enum_other = (t->enum_target == ENUM_1440) ? ENUM_1080 : ENUM_1440;
-    set_rc = sceRegMgrSetInt(REG_VIDEOOUT, enum_other);
+    enum_other = (t->enum_target == (int)prof->targets[FW_RES_1440].enum_id)
+                     ? (int)prof->targets[FW_RES_1080].enum_id
+                     : (int)prof->targets[FW_RES_1440].enum_id;
+    set_rc = sceRegMgrSetInt(prof->reg_videoout, enum_other);
     dlog("reapply: set_other=%d rc=%d", enum_other, set_rc);
     if (enum_other != enum_prev) {
         for (int i = 1; i <= OTHER_POLLS; i++) {
@@ -495,7 +663,7 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
         if (other_changed) { dlog("settle 1200ms"); sleep_ms(1200); }
     }
 
-    set_rc = sceRegMgrSetInt(REG_VIDEOOUT, t->enum_target);
+    set_rc = sceRegMgrSetInt(prof->reg_videoout, t->enum_target);
     dlog("reapply: set_target=%d rc=%d", t->enum_target, set_rc);
     for (int i = 1; i <= APPLY_POLLS; i++) {
         uint32_t m, p;
@@ -510,20 +678,30 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
         d54 = (int32_t)p - (int32_t)src_p54; if (d54 < 0) d54 = -d54;
         d58 = (int32_t)p - (int32_t)(src_p58 / 100u); if (d58 < 0) d58 = -d58;
         fd = r - t->f; if (fd < 0.0f) fd = -fd;
-        if (m == t->slot && (d0 <= 1 || d54 <= 1 || d58 <= 1) && fd <= 0.05f) {
-            pass = 1;
-            dlog("reapply: reached i=%d mode=0x%02x pclk=%u refresh=%.6f", i, (unsigned)m, p, (double)r);
-            break;
+        {
+            uint32_t cht = 0, cvt = 0, cha = 0, cva = 0;
+            int gm = cfg_geom(&cht, &cvt, &cha, &cva) == 0;
+            if ((m == t->slot || mode_to_enum(m) == t->enum_target) &&
+                (d0 <= 1 || d54 <= 1 || d58 <= 1) && fd <= 0.05f &&
+                (!gm || (cht == htot - 1u && cvt == vtot - 1u &&
+                         cha == t->w && cva == t->h))) {
+                pass = 1;
+                dlog("reapply: reached i=%d mode=0x%02x pclk=%u refresh=%.6f geom=%ux%u %ux%u",
+                     i, (unsigned)m, p, (double)r, (unsigned)cha, (unsigned)cva,
+                     (unsigned)t->w, (unsigned)t->h);
+                break;
+            }
         }
         if (i == 25 && !retried) {
             retried = 1;
-            set_rc = sceRegMgrSetInt(REG_VIDEOOUT, t->enum_target);
+            set_rc = sceRegMgrSetInt(prof->reg_videoout, t->enum_target);
             dlog("retry set_target=%d rc=%d", t->enum_target, set_rc);
         }
     }
 
     if (pass) {
         dlog("RESULT PASS mode=0x%02x pclk=%u refresh=%.6f", (unsigned)last_mode, last_pclk, (double)last_refresh);
+        patches_on_apply(t->f);
         if (save_conf && daemon_conf_save(t, forced) != 0)
             dlog("warning: applied but not saved");
         if (save_conf) {
@@ -535,15 +713,15 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
     }
 
     dlog("ROLLBACK: restoring backup (slot=0x%02x)", (unsigned)t->slot);
-    rc = write_kernel_entry("kernel_bak", kslot_va, bak_k, ENTRY_LEN);
+    rc = write_kernel_entry("kernel_bak", kslot_va, bak_k, elen);
     dlog("ROLLBACK: kernel rc=%d", rc);
-    rc = write_user_range("av_bak", g_ucr3, aslot_va, bak_a, ENTRY_LEN);
+    rc = write_user_range("av_bak", g_ucr3, aslot_va, bak_a, elen);
     dlog("ROLLBACK: av rc=%d", rc);
     if (side_saved) {
         rc = write_kernel_entry("side_bak", side_va, (uint8_t *)&side_old, 4);
         dlog("ROLLBACK: side rc=%d", rc);
     }
-    set_rc = sceRegMgrSetInt(REG_VIDEOOUT, enum_prev);
+    set_rc = sceRegMgrSetInt(prof->reg_videoout, enum_prev);
     dlog("ROLLBACK: set_prev=%d rc=%d", enum_prev, set_rc);
     for (int i = 1; i <= ROLLBACK_POLLS; i++) {
         uint32_t m, p;
@@ -556,10 +734,10 @@ static int daemon_apply(const target_t *t, int forced, int save_conf) {
     return E_APPLY;
 }
 
-/* ---- list/status ---- */
 struct litem { char spec[48]; char kind[10]; char label[20]; int cur; };
 static struct litem g_items[200];
 static int g_nitems;
+static pthread_mutex_t g_itemsmx = PTHREAD_MUTEX_INITIALIZER;
 
 static void list_add(const char *spec, const char *kind, const char *label, int cur) {
     if (g_nitems >= (int)(sizeof g_items / sizeof g_items[0])) return;
@@ -579,10 +757,13 @@ static void fmt_spec(char *buf, size_t n, uint32_t w, uint32_t h, float f) {
 }
 
 static int supported_res(uint32_t w, uint32_t h) {
-    return (w == 2560 && h == 1440) || (w == 1920 && h == 1080) || (w == 1280 && h == 720);
+    return w >= 400u && w <= 7680u && h >= 300u && h <= 4320u;
 }
 
 static void list_build(const struct edid_info *ei, uint32_t cmode, float crefresh) {
+    const struct fw_patch_profile *prof = patch_profile();
+    uint32_t cw = 0, ch = 0;
+    int have_cur = mode_geom(prof, cmode, &cw, &ch);
     g_nitems = 0;
     if (ei->valid) {
         for (int k = 0; k < ei->n_modes; k++) {
@@ -597,24 +778,8 @@ static void list_build(const struct edid_info *ei, uint32_t cmode, float crefres
             if (dup) continue;
             snprintf(label, sizeof label, "%ux%u", m->hactive, m->vactive);
             fd = crefresh - m->refresh; if (fd < 0.0f) fd = -fd;
-            list_add(spec, "edid", label, mode_matches(cmode, m->vactive == 1440 ? 0x43u : m->vactive == 1080 ? 0x08u : 0x02u) && fd <= 0.06f);
-        }
-    }
-    /* Current active mode, if not already listed. */
-    if (cmode && crefresh > 0.0f) {
-        uint32_t w = 0, h = 0;
-        if (mode_matches(cmode, 0x43u)) { w = 2560; h = 1440; }
-        else if (mode_matches(cmode, 0x08u)) { w = 1920; h = 1080; }
-        else if (mode_matches(cmode, 0x02u)) { w = 1280; h = 720; }
-        if (w) {
-            char spec[64];
-            int found = 0;
-            fmt_spec(spec, sizeof spec, w, h, crefresh);
-            for (int j = 0; j < g_nitems; j++) {
-                if (g_items[j].cur) { found = 1; break; }
-                if (!strcmp(g_items[j].spec, spec)) { g_items[j].cur = 1; found = 1; break; }
-            }
-            if (!found) list_add(spec, "current", "active", 1);
+            list_add(spec, "edid", label,
+                     have_cur && m->hactive == cw && m->vactive == ch && fd <= 0.06f);
         }
     }
 }
@@ -629,43 +794,76 @@ static void cmd_list(int fd) {
     ei = g_ei;
     pthread_mutex_unlock(&g_eimx);
     (void)cfg_get(&m, &p, &r);
+    pthread_mutex_lock(&g_itemsmx);
     list_build(&ei, m, r);
     sendf(fd, "OK\nCOUNT %d\n", g_nitems);
     for (int k = 0; k < g_nitems; k++)
         sendf(fd, "%s|%s|%s|%s\n",
               g_items[k].spec, g_items[k].kind, g_items[k].label,
               g_items[k].cur ? "*" : "-");
+    pthread_mutex_unlock(&g_itemsmx);
+}
+
+/* Current output spec straight from the kernel cfg. */
+static int live_spec(char *out, size_t cap, int force) {
+    const struct fw_patch_profile *p = patch_profile();
+    uint32_t m = 0, pclk = 0, w = 0, h = 0;
+    float r = 0.0f;
+
+    if (!p || cfg_get(&m, &pclk, &r) != 0 || r <= 0.0f) return 0;
+    {
+        uint32_t cht = 0, cvt = 0;
+        if (cfg_geom(&cht, &cvt, &w, &h) != 0 || !w || !h) {
+            if (!mode_geom(p, m, &w, &h)) return 0;
+        }
+    }
+    if (force) snprintf(out, cap, "%ux%u@%.2f force", w, h, (double)r);
+    else snprintf(out, cap, "%ux%u@%.2f", w, h, (double)r);
+    return 1;
 }
 
 static void cmd_status(int fd) {
     uint32_t m = 0, p = 0;
     float r = 0.0f;
-    char spec[64] = "-";
-    int confd = open(CONF_PATH, O_RDONLY);
-    if (confd >= 0) {
-        char b[80];
-        int n = (int)read(confd, b, sizeof b - 1);
-        close(confd);
-        if (n > 0) {
-            b[n] = '\0';
-            for (int i = 0; i < n; i++) if (b[i] == '\r' || b[i] == '\n') b[i] = '\0';
-            snprintf(spec, sizeof spec, "%s", b);
+    char spec[64] = "-", live[64] = "-";
+    uint32_t lw = 0, lh = 0;
+    const struct fw_patch_profile *prof = patch_profile();
+    if (cfg_get(&m, &p, &r) != 0) { sendf(fd, "ERR E_KERNEL\n"); return; }
+    (void)live_spec(live, sizeof live, 1);
+    if (prof && r > 0.0f) {
+        uint32_t cht = 0, cvt = 0;
+        if (cfg_geom(&cht, &cvt, &lw, &lh) != 0 || !lw || !lh)
+            (void)mode_geom(prof, m, &lw, &lh);
+    }
+    {
+        int confd = open(CONF_PATH, O_RDONLY);
+        if (confd >= 0) {
+            char b[80];
+            int n = (int)read(confd, b, sizeof b - 1);
+            close(confd);
+            if (n > 0) {
+                b[n] = '\0';
+                for (int i = 0; i < n; i++) if (b[i] == '\r' || b[i] == '\n') b[i] = '\0';
+                snprintf(spec, sizeof spec, "%s", b);
+            }
         }
     }
-    if (cfg_get(&m, &p, &r) != 0) { sendf(fd, "ERR E_KERNEL\n"); return; }
-    sendf(fd, "OK spec=%s mode=0x%02x pclk=%u refresh=%.2f\n",
-          spec, (unsigned)m, p, (double)r);
+    sendf(fd, "OK spec=%s live=%s w=%u h=%u mode=0x%02x pclk=%u refresh=%.2f%s\n",
+          spec, live, (unsigned)lw, (unsigned)lh, (unsigned)m, p, (double)r,
+          g_busy ? " applying=1" : "");
 }
 
-/* Raw OTG readback: MMIO base at ktext+0x2C25168, regs per port. */
 static void cmd_regs(int fd) {
     static const uint32_t regs[] = {
         0x5024, 0x5026, 0x5047, 0x5048, 0x5049, 0x4FF0, 0x4FF1, 0x4FF2, 0x4FF3
     };
+    const struct fw_patch_profile *prof = patch_profile();
     enum { NREG = (int)(sizeof regs / sizeof regs[0]) };
     uint32_t v[2][NREG];
     uint64_t base = 0;
-    int rc = kernel_copyout((intptr_t)(g_ktext + 0x2C25168ULL), &base, 8);
+    int rc;
+    if (!prof) { sendf(fd, "ERR E_KERNEL\n"); return; }
+    rc = kernel_copyout((intptr_t)(g_ktext + prof->otg_base_ptr_rva), &base, 8);
     dlog("regs: base=0x%llx rc=%d", (unsigned long long)base, rc);
     if (rc != 0 || !base) {
         sendf(fd, "ERR E_KERNEL rc=%d\n", rc != 0 ? -1 : -2);
@@ -691,12 +889,18 @@ static void cmd_regs(int fd) {
         sendf(fd, "pol P%d H=%d V=%d\n", p, (int)(v[p][0] & 1u), (int)(v[p][1] & 1u));
 }
 
-/* Debug: dump one kernel mode-table entry (decoded + raw). */
 static void cmd_entry(int fd, const char *arg) {
-    uint8_t e[ENTRY_LEN];
+    const struct fw_patch_profile *prof = patch_profile();
+    uint8_t e[ENTRY_MAX];
     unsigned slot = 0xffffffffu;
     if (!arg || sscanf(arg, "%x", &slot) != 1 || slot > 0x4f) { sendf(fd, "ERR E_ARG\n"); return; }
-    if (read_kernel_entry(g_ktext + KERNEL_MODETAB + (uint64_t)slot * ENTRY_LEN, e, ENTRY_LEN) != 0) {
+    if (!prof || prof->entry_len == 0 || prof->entry_len > ENTRY_MAX) {
+        sendf(fd, "ERR E_KERNEL\n");
+        return;
+    }
+    memset(e, 0, sizeof e);
+    if (read_kernel_entry(g_ktext + prof->kernel_modetab_rva + (uint64_t)slot * prof->entry_len,
+                          e, (int)prof->entry_len) != 0) {
         sendf(fd, "ERR E_KERNEL\n");
         return;
     }
@@ -714,7 +918,7 @@ static int autoload_enabled(void) {
     char b[8];
     int fd = open(AUTOLOAD_PATH, O_RDONLY);
     int n;
-    if (fd < 0) return 0; /* default off */
+    if (fd < 0) return 0;
     n = (int)read(fd, b, sizeof b - 1);
     close(fd);
     if (n <= 0) return 0;
@@ -747,6 +951,7 @@ static void cmd_autoload(int fd, const char *arg) {
 #define WD_MS 20000
 static volatile int g_wd_armed;
 static volatile unsigned g_wd_gen;
+static volatile unsigned g_keep_gen;
 
 struct wd_job { unsigned gen; char spec[64]; };
 
@@ -769,7 +974,7 @@ static void *wd_thread(void *p) {
     while (!__sync_bool_compare_and_swap(&g_busy, 0, 1)) {
         if (++tries > 50) {
             dlog("watchdog: busy, rollback skipped");
-            g_wd_armed = 0;
+            if (j->gen == g_wd_gen) g_wd_armed = 0;
             free(j);
             return 0;
         }
@@ -788,25 +993,31 @@ static void *wd_thread(void *p) {
         int rc = t ? daemon_apply(t, 1, 1) : E_UNSUPPORTED;
         dlog("watchdog: rollback rc=%d", rc);
     }
-    g_wd_armed = 0;
+    if (j->gen == g_wd_gen) g_wd_armed = 0;
     __sync_lock_release(&g_busy);
     free(j);
     return 0;
 }
 
-static void wd_arm(const char *spec) {
+static void wd_arm(const char *spec, unsigned keep_start) {
     struct wd_job *j;
     pthread_t th;
 
     wd_cancel();
+    if (g_keep_gen != keep_start) return;
     j = malloc(sizeof *j);
     if (!j) return;
     j->gen = __sync_add_and_fetch(&g_wd_gen, 1);
     snprintf(j->spec, sizeof j->spec, "%s", spec);
     g_wd_armed = 1;
+    if (g_keep_gen != keep_start) {
+        g_wd_armed = 0;
+        free(j);
+        return;
+    }
     dlog("watchdog: armed prev=%s", j->spec);
     if (pthread_create(&th, 0, wd_thread, j) != 0) {
-        g_wd_armed = 0;
+        if (j->gen == g_wd_gen) g_wd_armed = 0;
         free(j);
         return;
     }
@@ -828,29 +1039,12 @@ static int conf_read_spec(char *out, size_t cap) {
     return n > 0;
 }
 
-/* Rollback target for the very first apply (no saved conf yet): the live mode. */
-static int live_spec(char *out, size_t cap) {
-    static const struct { uint32_t mode, w, h; } geo[] = {
-        { 0x43, 2560, 1440 }, { 0x44, 2560, 1440 },
-        { 0x08, 1920, 1080 }, { 0x09, 1920, 1080 },
-        { 0x02, 1280, 720  },
-    };
-    uint32_t m = 0, p = 0;
-    float r = 0.0f;
-
-    if (cfg_get(&m, &p, &r) != 0 || r <= 0.0f) return 0;
-    for (size_t i = 0; i < sizeof geo / sizeof geo[0]; i++) {
-        if (geo[i].mode != m) continue;
-        snprintf(out, cap, "%ux%u@%.2f force", (unsigned)geo[i].w, (unsigned)geo[i].h, (double)r);
-        return 1;
-    }
-    return 0;
-}
-
-/* Raw per-display cfg: what geometry the kernel actually drives. */
 static void cmd_dcfg(int fd) {
+    const struct fw_patch_profile *prof = patch_profile();
     uint8_t b[0x60];
-    uint64_t va = g_ktext + PERDISP_RVA + PERDISP_CFG;
+    uint64_t va;
+    if (!prof) { sendf(fd, "ERR E_KERNEL\n"); return; }
+    va = g_ktext + prof->perdisp_rva + prof->perdisp_cfg;
 
     if (kernel_copyout((intptr_t)va, b, sizeof b) != 0) { sendf(fd, "ERR E_KERNEL\n"); return; }
     sendf(fd, "OK va=0x%llx\n", (unsigned long long)va);
@@ -889,6 +1083,7 @@ static void cmd_log(int fd, const char *arg) {
 }
 
 static void cmd_keep(int fd) {
+    __sync_add_and_fetch(&g_keep_gen, 1);
     wd_cancel();
     sendf(fd, "OK\n");
 }
@@ -900,6 +1095,7 @@ static void cmd_apply(int fd, const char *arg) {
     int rc, why = 0;
     char prev[64];
     char spec_arg[192];
+    unsigned keep_start;
     int have_prev;
 
     if (!arg || !*arg) { sendf(fd, "ERR E_ARG\n"); return; }
@@ -921,30 +1117,33 @@ static void cmd_apply(int fd, const char *arg) {
             sleep_ms(100);
         }
     }
-    have_prev = conf_read_spec(prev, sizeof prev);
-    if (!have_prev) have_prev = live_spec(prev, sizeof prev);
+    have_prev = live_spec(prev, sizeof prev, 1);
+    if (!have_prev) have_prev = conf_read_spec(prev, sizeof prev);
     if (!have_prev) {
-        /* Live mode not expressible (e.g. 2160p): roll back to the mode every
-         * sink shows instead of leaving the user with no way back. */
+        /* Live mode not expressible: roll back to the mode every sink shows
+         * instead of leaving the user with no way back. */
         snprintf(prev, sizeof prev, "1920x1080@60 force");
         have_prev = 1;
         dlog("watchdog: live mode unknown, fallback prev=%s", prev);
     }
     wd_cancel();   /* a new apply supersedes the previous watchdog */
+    keep_start = g_keep_gen;
     sendf(fd, "ACK\n");
     dlog("apply %s start (slot=0x%02x synth=%d rb=%d cvt=%d forced=%d)",
          arg, (unsigned)t->slot, t->synth, t->cvt_rb, t->cvt_time, forced);
     rc = daemon_apply(t, forced, 1);
+    if (rc == E_OK && have_prev && !noarm && g_keep_gen == keep_start) wd_arm(prev, keep_start);
     __sync_lock_release(&g_busy);
     dlog("RESULT %s apply=%s %s", rc == E_OK ? "OK" : "FAIL", arg, ecode(rc));
-    if (rc == E_OK && have_prev && !noarm) wd_arm(prev);
 }
 
 static void client_loop(int fd) {
     char line[192];
     for (;;) {
         const char *a;
-        if (read_line(fd, line, sizeof line) < 0) break;
+        int rr = read_line(fd, line, sizeof line);
+        if (rr == -2) { sendf(fd, "ERR E_ARG\n"); continue; }
+        if (rr < 0) break;
         if (!strcmp(line, "list")) { cmd_list(fd); }
         else if (!strcmp(line, "status")) { cmd_status(fd); }
         else if (!strncmp(line, "autoload", 8) && (line[8] == ' ' || line[8] == '\t' || line[8] == '\0' || line[8] == 0)) {
@@ -981,6 +1180,7 @@ static void client_loop(int fd) {
 static void *client_thread(void *p) {
     int fd = (int)(intptr_t)p;
     client_loop(fd);
+    __sync_fetch_and_sub(&g_clients, 1);
     return 0;
 }
 
@@ -997,7 +1197,6 @@ static void on_term(int sig) {
     if (g_wake[1] >= 0) (void)write(g_wake[1], &c, 1);
 }
 
-/* Owns the listening socket and the accept loop for the whole process life. */
 static void *listener_thread(void *arg) {
     (void)arg;
     dlog("listener: enter");
@@ -1025,14 +1224,22 @@ static void *listener_thread(void *arg) {
                 pthread_t th;
 
                 (void)setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-                if (pthread_create(&th, 0, client_thread, (void *)(intptr_t)c) == 0)
-                    pthread_detach(th);
-                else
+                if (__sync_fetch_and_add(&g_clients, 1) >= MAX_CLIENTS) {
+                    __sync_fetch_and_sub(&g_clients, 1);
                     close(c);
+                } else if (pthread_create(&th, 0, client_thread, (void *)(intptr_t)c) == 0) {
+                    pthread_detach(th);
+                } else {
+                    __sync_fetch_and_sub(&g_clients, 1);
+                    close(c);
+                }
             }
         }
     }
-    if (g_srv >= 0) { close(g_srv); g_srv = -1; }
+    /* Keep the listening socket open until the process exits (g_stop): a second
+     * instance must not bind while old keeper/rollback threads are still alive
+     * (double payload -> concurrent HBC writes -> panic). OS closes it on _exit. */
+    if (g_srv >= 0 && !g_stop) { close(g_srv); g_srv = -1; }
     dlog("listener: exit stop=%d", (int)g_stop);
     return 0;
 }
@@ -1062,13 +1269,17 @@ static int start_listener(void) {
 
 int avseld_entry(void) {
     struct edid_info ei;
+    const struct fw_patch_profile *prof = patch_profile();
 
-    kernel_set_ucred_authid(getpid(), 0x4801000000000013ULL);
     kernel_set_proc_rootdir(getpid(), kernel_get_root_vnode());
+    if (prof) kernel_set_ucred_authid(getpid(), prof->authid);
 
     g_log = open(DLOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     g_ktext = (uint64_t)KERNEL_ADDRESS_TEXT_BASE;
-    if (discover_dmap(&g_dmap, &g_kcr3) != 0) {
+    if (!prof) {
+        dlog("avseld: no firmware profile for fw=0x%08x, kernel/AvControl patches disabled",
+             kernel_get_fw_version());
+    } else if (discover_dmap(&g_dmap, &g_kcr3) != 0) {
         dlog("FATAL dmap");
         return 1;
     }
@@ -1101,7 +1312,6 @@ int avseld_entry(void) {
     if (start_listener() != 0) { dlog("FATAL listener thread"); return 1; }
     dlog("listener thread running");
 
-    /* One autoload attempt from the persisted config, only when enabled. */
     if (!autoload_enabled()) {
         dlog("autoload: disabled");
     } else if (__sync_bool_compare_and_swap(&g_busy, 0, 1)) {
@@ -1130,6 +1340,8 @@ int avseld_entry(void) {
         }
         __sync_lock_release(&g_busy);
     }
+
+    patches_start();
 
     /* Main never returns: it waits for the listener, and only quit/SIGTERM
      * sets g_stop. An unexpected listener death is restarted, not absorbed. */

@@ -138,11 +138,19 @@ static void cta_parse(const uint8_t *x, struct edid_info *out)
         } else if (tag == 3 && ln >= 3) {
             uint32_t oui = (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
                            ((uint32_t)data[2] << 16);
-            if (oui == 0x000c03 && ln >= 7)
-                out->max_tmds_mhz = (uint32_t)data[6] * 5;
-            else if (oui == 0xc45dd8 && ln >= 5) {
+            if (oui == 0x000c03) {
+                /* HDMI VSDB: byte6 = Max_TMDS_Character_Rate*5; absent/zero -> 165 MHz default */
+                if (ln >= 7 && data[6])
+                    out->max_tmds_mhz = (uint32_t)data[6] * 5;
+                else if (!out->max_tmds_mhz)
+                    out->max_tmds_mhz = 165;
+            } else if (oui == 0xc45dd8 && ln >= 8) {
+                /* HDMI Forum VSDB: data[4] = Max_TMDS_Character_Rate*5,
+                   data[7][3:0] = Max_FRL_Rate (data starts at the OUI). */
                 out->hf_vsdb = 1;
-                out->hf_max_rate = (uint32_t)data[4] * 5;
+                if (data[4])
+                    out->max_tmds_mhz = (uint32_t)data[4] * 5;
+                out->hf_max_rate = (uint32_t)(data[7] & 0x0f);
             }
         } else if (tag == 7 && ln >= 1 && data[0] == 0x0e) {
             /* YCbCr 4:2:0 VIC list */
@@ -185,7 +193,7 @@ int edid_parse(const uint8_t *blob, size_t len, struct edid_info *out)
         return -1;
 
     b = blob + off;
-    out->valid = 1; /* header matched; checksum is not enforced (parity with python) */
+    out->valid = 1; /* header matched; checksum is not enforced */
 
     for (k = 0; k < 8; k++) {
         uint8_t b0 = b[38 + 2 * k], b1 = b[39 + 2 * k];

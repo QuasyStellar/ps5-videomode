@@ -1,10 +1,4 @@
-/* videomode fixes: idempotent, best-effort, no mode applied.
- * 1   kernel: pclk whitelist + mode-id gate
- * 1d  kernel: VSync polarity
- * 2   AvControl: EDID max TMDS -> 340 MHz
- * 3   AvControl: bandwidth bypass for 1440p>60
- * 5   Home shortcut
- * Log: /data/videomode.log */
+/* videomode fixes: idempotent, best-effort, no mode applied. Phases: 1 kernel pclk/mode-id, 1d VSync polarity, 2 EDID max TMDS, 3 bandwidth bypass, 5 Home shortcut. Log: /data/videomode.log */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -20,11 +14,13 @@
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
 
+/* Firmware profile table (defined in patches.c). */
+#define AVSEL_PROFILE_ONLY
+#include "../avsel/patches.c"
+#undef AVSEL_PROFILE_ONLY
+
 #define LOG_PATH "/data/videomode.log"
 
-#define VMSPACE_VM_PMAP 0x1D8ULL
-#define PMAP_PM_PML4    0x20ULL
-#define PMAP_PM_CR3     0x28ULL
 #define PAMASK          0x000FFFFFFFFFF000ULL
 #define PTE_RW          0x0000000000000002ULL
 #define PTE_XO          (1ULL << 58) /* Sony execute-only bit on kernel text leaves */
@@ -35,12 +31,6 @@
 #define PTE_NX          0x8000000000000000ULL
 #define PTE_PS          0x80ULL
 
-#define ENTRY_LEN       0x98
-#define AV_MODETAB      0x4DA730ULL
-
-
-
-
 /* Home shortcut (best-effort). No dlopen/pthread. */
 extern int sceUserServiceInitialize(void *);
 extern int sceAppInstUtilInitialize(void);
@@ -48,7 +38,6 @@ extern int sceAppInstUtilTerminate(void);
 extern int sceAppInstUtilAppInstallTitleDir(const char *title_id, const char *dir, const void *reserved);
 
 
-/* ---- log ---- */
 static int g_log = -1;
 static void out(const char *fmt, ...) {
     char buf[1024];
@@ -78,7 +67,6 @@ static int starts_with(const char *s, const char *pfx) {
 }
 
 
-/* ---- kernel R/W ---- */
 static int read_kernel(uint64_t va, uint8_t *buf, int len) {
     return kernel_copyout((intptr_t)va, buf, (size_t)len);
 }
@@ -90,16 +78,17 @@ static uint64_t g_dmap = 0;
 static uint64_t g_kcr3 = 0;
 static uint64_t g_ktext = 0;
 
-static int discover_dmap(uint64_t *out_dmap, uint64_t *out_cr3) {
+static int discover_dmap(const struct fw_patch_profile *prof, uint64_t *out_dmap, uint64_t *out_cr3) {
     uint64_t proc0 = 0, vmspace = 0, pmap = 0, pml4 = 0, cr3 = 0;
+    if (!prof) return -1;
     proc0 = (uint64_t)kernel_get_proc(0);
     if (!proc0) return -1;
     if (kernel_copyout((intptr_t)(proc0 + KERNEL_OFFSET_PROC_P_VMSPACE), &vmspace, 8) != 0 || !vmspace)
         return -2;
-    if (kernel_copyout((intptr_t)(vmspace + VMSPACE_VM_PMAP), &pmap, 8) != 0 || !pmap)
+    if (kernel_copyout((intptr_t)(vmspace + prof->vm_pmap_off), &pmap, 8) != 0 || !pmap)
         return -3;
-    if (kernel_copyout((intptr_t)(pmap + PMAP_PM_PML4), &pml4, 8) != 0) return -4;
-    if (kernel_copyout((intptr_t)(pmap + PMAP_PM_CR3), &cr3, 8) != 0) return -5;
+    if (kernel_copyout((intptr_t)(pmap + prof->pmap_pml4_off), &pml4, 8) != 0) return -4;
+    if (kernel_copyout((intptr_t)(pmap + prof->pmap_cr3_off), &cr3, 8) != 0) return -5;
     *out_dmap = pml4 - cr3;
     *out_cr3 = cr3;
     return 0;
@@ -116,7 +105,6 @@ static const char *pte_flags(uint64_t e) {
     return s;
 }
 
-/* Walk VA in pmap (cr3_pa) to leaf PTE. */
 static int walk_leaf(const char *name, uint64_t cr3_pa, uint64_t va,
                      uint64_t *out_entry, uint64_t *out_slot, int *out_level) {
     uint64_t table = cr3_pa & PAMASK;
@@ -157,20 +145,12 @@ static int restore_pte(const char *name, uint64_t slot, uint64_t orig, const cha
     return rc != 0 ? -1 : 0;
 }
 
-/* ---- proc / AvControl ---- */
-#define PROC_NAME_OFF_1000_11XX 0x5DCu
-static uint32_t proc_name_off(void) {
-    uint32_t fw = kernel_get_fw_version() & 0xffff0000u;
-    if (fw >= 0x12000000u) return 0x5E4u;
-    if (fw >= 0x10000000u) return 0x5DCu;
-    if (fw >= 0x7000000u)  return 0x5D4u;
-    if (fw >= 0x6000000u)  return 0x5C4u;
-    return 0x59Cu;
-}
-
-static int find_avcontrol(pid_t *out_pid, char *out_name, size_t out_cap) {
-    uint32_t noff = proc_name_off();
+static int find_avcontrol(const struct fw_patch_profile *prof, pid_t *out_pid,
+                          char *out_name, size_t out_cap) {
+    uint32_t noff;
     uint64_t p = 0;
+    if (!prof) return -2;
+    noff = prof->proc_name_off;
     if (kernel_copyout(KERNEL_ADDRESS_ALLPROC, &p, 8) != 0 || !p) {
         out("PHASE3: KERNEL_ADDRESS_ALLPROC unreadable, fallback to proc0\n");
         p = (uint64_t)kernel_get_proc(0);
@@ -197,13 +177,13 @@ static int find_avcontrol(pid_t *out_pid, char *out_name, size_t out_cap) {
     return -2;
 }
 
-static int proc_cr3(pid_t pid, uint64_t *out_cr3) {
+static int proc_cr3(const struct fw_patch_profile *prof, pid_t pid, uint64_t *out_cr3) {
     uint64_t proc = (uint64_t)kernel_get_proc(pid);
-    if (!proc) return -1;
     uint64_t vmspace = 0, pmap = 0, cr3 = 0;
+    if (!prof || !proc) return -1;
     if (kernel_copyout((intptr_t)(proc + KERNEL_OFFSET_PROC_P_VMSPACE), &vmspace, 8) != 0 || !vmspace) return -2;
-    if (kernel_copyout((intptr_t)(vmspace + VMSPACE_VM_PMAP), &pmap, 8) != 0 || !pmap) return -3;
-    if (kernel_copyout((intptr_t)(pmap + PMAP_PM_CR3), &cr3, 8) != 0 || !cr3) return -4;
+    if (kernel_copyout((intptr_t)(vmspace + prof->vm_pmap_off), &pmap, 8) != 0 || !pmap) return -3;
+    if (kernel_copyout((intptr_t)(pmap + prof->pmap_cr3_off), &cr3, 8) != 0 || !cr3) return -4;
     *out_cr3 = cr3;
     return 0;
 }
@@ -218,8 +198,8 @@ static int user_va_to_pa(uint64_t cr3_pa, uint64_t va, uint64_t *out_pa) {
         if (kernel_copyout((intptr_t)slot, &e, 8) != 0) return -10;
         if (!(e & 1)) return -11;
         if (e & 0x80) {
-            if (lv == 2) { *out_pa = (e & 0x000FFFFFC0000000ULL) | (va & 0x3FFFFFFFULL); return 0; }
-            if (lv == 1) { *out_pa = (e & 0x000FFFFFFFE00000ULL) | (va & 0x1FFFFFULL); return 0; }
+            if (lv == 2) { *out_pa = (e & 0x000FFFFFFFE00000ULL) | (va & 0x1FFFFFULL); return 0; }
+            if (lv == 1) { *out_pa = (e & 0x000FFFFFC0000000ULL) | (va & 0x3FFFFFFFULL); return 0; }
             return -12;
         }
         if (lv == 3) { *out_pa = (e & PAMASK) | (va & 0xFFFULL); return 0; }
@@ -261,8 +241,8 @@ static int write_user_range(const char *name, uint64_t cr3_pa, uint64_t va, cons
         rc = walk_leaf(name, cr3_pa, cur_va, &entry, &slot, &level);
         if (rc != 0) return rc;
         if (entry & 0x80) {
-            if (level == 2) pa = (entry & 0x000FFFFFC0000000ULL) | (cur_va & 0x3FFFFFFFULL);
-            else if (level == 1) pa = (entry & 0x000FFFFFFFE00000ULL) | (cur_va & 0x1FFFFFULL);
+            if (level == 2) pa = (entry & 0x000FFFFFFFE00000ULL) | (cur_va & 0x1FFFFFULL);
+            else if (level == 1) pa = (entry & 0x000FFFFFC0000000ULL) | (cur_va & 0x3FFFFFFFULL);
             else return -12;
         } else {
             pa = (entry & PAMASK) | (cur_va & 0xFFFULL);
@@ -299,177 +279,110 @@ static int write_user_range(const char *name, uint64_t cr3_pa, uint64_t va, cons
 
 /* Phase 1: pclk whitelist + mode-id gate (C.1/C.2b/C.3). */
 typedef struct {
-    const char *name;
-    uint64_t rva;
-    uint8_t orig[8];
-    uint8_t patch[8];
-    int len;
+    const struct fw_patch_site *site;
     uint64_t slot;
     uint64_t orig_pte;
     int toggled;
     int applied;
 } kpatch_t;
 
-static const uint8_t c1_orig[]  = { 0x55, 0x48, 0x89, 0xe5, 0xb0, 0x01 };
-static const uint8_t c1_patch[] = { 0xb0, 0x01, 0xc3, 0x90, 0x90, 0x90 };
-static const uint8_t c2_orig[]  = { 0x0f, 0x83, 0xaa, 0x00, 0x00, 0x00 };
-static const uint8_t c2_patch[] = { 0x0f, 0x83, 0x2e, 0x03, 0x00, 0x00 };
-static const uint8_t c3_orig[]  = { 0x41, 0x83, 0x7e, 0x0c, 0x4a };
-static const uint8_t c3_patch[] = { 0x41, 0x83, 0x7e, 0x0c, 0x4c };
-
-static kpatch_t g_kpatches[] = {
-    /* rva = va - dump base 0xFFFFFFFFD0030000; runtime va = g_ktext + rva */
-    { "C.1_pclk", 0x0067CB20ULL, {0}, {0}, 6, 0, 0, 0, 0 },
-    { "C.2b_gate",0x0067CEA2ULL, {0}, {0}, 6, 0, 0, 0, 0 },
-    { "C.3_mode", 0x002C90D6ULL, {0}, {0}, 5, 0, 0, 0, 0 },
-};
-#define N_KPATCHES (int)(sizeof(g_kpatches) / sizeof(g_kpatches[0]))
-
-static int phase1_c123b(void) {
+static int phase1_c123b(const struct fw_patch_profile *prof) {
+    kpatch_t kpatches[16];
     int failures = 0;
     int mismatches = 0;
-    memcpy(g_kpatches[0].orig, c1_orig, 6); memcpy(g_kpatches[0].patch, c1_patch, 6);
-    memcpy(g_kpatches[1].orig, c2_orig, 6); memcpy(g_kpatches[1].patch, c2_patch, 6);
-    memcpy(g_kpatches[2].orig, c3_orig, 5); memcpy(g_kpatches[2].patch, c3_patch, 5);
+    int applied = 0;
+    int n = prof->n_kpatches;
+    if (!prof->kpatches || n <= 0) {
+        out("phase1: no patch sites in profile\n");
+        return -1;
+    }
+    if (n > (int)(sizeof kpatches / sizeof kpatches[0]))
+        n = (int)(sizeof kpatches / sizeof kpatches[0]);
+    memset(kpatches, 0, sizeof kpatches);
+    for (int i = 0; i < n; i++) kpatches[i].site = &prof->kpatches[i];
 
     out("=== PHASE 1: C.1/C.2b/C.3 kernel patches ===\n");
-    for (int i = 0; i < N_KPATCHES; i++) {
-        kpatch_t *p = &g_kpatches[i];
+    for (int i = 0; i < n; i++) {
+        kpatch_t *p = &kpatches[i];
+        const struct fw_patch_site *s = p->site;
         uint8_t cur[8];
         char hs[32];
         uint64_t entry = 0, slot = 0;
-        uint64_t va = g_ktext + p->rva;
-        int level = -1, rc;
-        if (read_kernel(va, cur, p->len) != 0) {
-            out("%s read FAIL va=0x%llx\n", p->name, (unsigned long long)va);
+        uint64_t va = g_ktext + s->rva;
+        int level = -1, rc, len = s->len;
+        if (len <= 0 || len > (int)sizeof cur) {
+            out("%s bad length %d\n", s->name, len);
+            failures++;
+            continue;
+        }
+        if (read_kernel(va, cur, len) != 0) {
+            out("%s read FAIL va=0x%llx\n", s->name, (unsigned long long)va);
             mismatches++;
             continue;
         }
-        hexstr(cur, p->len, hs, sizeof(hs));
-        out("%s va=0x%llx rva=0x%llx cur=%s\n", p->name,
-            (unsigned long long)va, (unsigned long long)p->rva, hs);
-        if (memcmp(cur, p->patch, (size_t)p->len) == 0) { out("%s already patched\n", p->name); continue; }
-        if (memcmp(cur, p->orig, (size_t)p->len) != 0) {
-            out("%s MISMATCH (expected orig/patch)\n", p->name);
+        hexstr(cur, len, hs, sizeof(hs));
+        out("%s va=0x%llx rva=0x%llx cur=%s\n", s->name,
+            (unsigned long long)va, (unsigned long long)s->rva, hs);
+        if (memcmp(cur, s->patch, (size_t)len) == 0) { out("%s already patched\n", s->name); continue; }
+        if (memcmp(cur, s->orig, (size_t)len) != 0) {
+            out("%s MISMATCH (expected orig/patch)\n", s->name);
             mismatches++;
             continue;
         }
-        rc = walk_leaf(p->name, g_kcr3, va, &entry, &slot, &level);
-        if (rc != 0) { out("%s walk FAIL rc=%d\n", p->name, rc); failures++; continue; }
+        rc = walk_leaf(s->name, g_kcr3, va, &entry, &slot, &level);
+        if (rc != 0) { out("%s walk FAIL rc=%d\n", s->name, rc); failures++; continue; }
         p->slot = slot; p->orig_pte = entry;
         if (!(entry & PTE_RW)) {
             uint64_t rw_entry = entry | PTE_RW, rb = 0;
             rc = kernel_copyin(&rw_entry, (intptr_t)slot, 8);
-            if (rc != 0) { out("%s PTE toggle FAIL rc=%d\n", p->name, rc); failures++; continue; }
+            if (rc != 0) { out("%s PTE toggle FAIL rc=%d\n", s->name, rc); failures++; continue; }
             if (kernel_copyout((intptr_t)slot, &rb, 8) != 0 || !(rb & PTE_RW)) {
-                out("%s PTE verify FAIL\n", p->name);
-                (void)restore_pte(p->name, slot, entry, "toggle-fail");
+                out("%s PTE verify FAIL\n", s->name);
+                (void)restore_pte(s->name, slot, entry, "toggle-fail");
                 failures++; continue;
             }
             p->toggled = 1;
-            out("%s PTE toggled RW\n", p->name);
+            out("%s PTE toggled RW\n", s->name);
         }
-        rc = write_kernel(va, p->patch, p->len);
-        if (rc != 0) { out("%s write FAIL rc=%d\n", p->name, rc); failures++; continue; }
+        rc = write_kernel(va, s->patch, len);
+        if (rc != 0) { out("%s write FAIL rc=%d\n", s->name, rc); failures++; continue; }
         memset(cur, 0, sizeof(cur));
-        if (read_kernel(va, cur, p->len) != 0 || memcmp(cur, p->patch, (size_t)p->len) != 0) {
-            out("%s readback FAIL\n", p->name);
+        if (read_kernel(va, cur, len) != 0 || memcmp(cur, s->patch, (size_t)len) != 0) {
+            out("%s readback FAIL\n", s->name);
             failures++; continue;
         }
-        hexstr(cur, p->len, hs, sizeof(hs));
-        out("%s patched readback=%s\n", p->name, hs);
+        hexstr(cur, len, hs, sizeof(hs));
+        out("%s patched readback=%s\n", s->name, hs);
         p->applied = 1;
+        applied++;
     }
 
-    /* restore PTEs */
-    for (int i = 0; i < N_KPATCHES; i++) {
-        kpatch_t *p = &g_kpatches[i];
+    for (int i = 0; i < n; i++) {
+        kpatch_t *p = &kpatches[i];
         if (p->toggled) {
-            if (restore_pte(p->name, p->slot, p->orig_pte, "post-patch") != 0) failures++;
-            else { p->toggled = 0; out("%s PTE restored\n", p->name); }
+            if (restore_pte(p->site->name, p->slot, p->orig_pte, "post-patch") != 0) failures++;
+            else { p->toggled = 0; out("%s PTE restored\n", p->site->name); }
         }
     }
 
-    out("phase1: applied=%d mismatches=%d failures=%d\n",
-        (g_kpatches[0].applied?1:0)+(g_kpatches[1].applied?1:0)+(g_kpatches[2].applied?1:0),
-        mismatches, failures);
+    out("phase1: applied=%d mismatches=%d failures=%d\n", applied, mismatches, failures);
     return (failures == 0 && mismatches == 0) ? 0 : -1;
 }
 
 /* Phase 1d: VSync polarity, cave-first, VA = ktext + RVA. */
-typedef struct {
-    const char *name;
-    uint64_t rva;
-    const uint8_t *orig;
-    const uint8_t *patch;
-    int len;
-} kpatch_rva_def_t;
-
-static const uint8_t pol_v1_orig[] = {
-    0x55,0x48,0x89,0xe5,                         /* push rbp; mov rbp,rsp */
-    0x48,0x8b,0x05,0x1d,0xe2,0x1c,0x02,         /* mov rax,[rip+0x21ce21d] */
-    0xc1,0xe7,0x07,                               /* shl edi,7 */
-    0x81,0xe6,0xff,0x7f,0x00,0x00,               /* and esi,0x7fff */
-    0x81,0xc7,0x26,0x50,0x00,0x00,               /* add edi,0x5026 */
-    0x48,0x63,0xcf,                               /* movsxd rcx,edi */
-    0x89,0x34,0x88,                               /* mov [rax+rcx*4],esi */
-    0x5d,0xc3                                     /* pop rbp; ret */
-};
-static const uint8_t pol_v1_patch[] = {
-    0xe9,0x6b,0xca,0x25,0x00,                   /* jmp V2h (0xcb39b0) */
-    0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,
-    0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,
-    0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,
-    0x90,0x90
-};
-static const uint8_t pol_v2h_orig[73] = {
-    0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,
-    0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,
-    0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,
-    0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,
-    0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,
-    0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,
-    0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,
-    0x90,0x90,0x90
-};
-static const uint8_t pol_v2h_patch[] = {
-    0x53,                                           /* push rbx */
-    0x89,0xfb,                                     /* mov ebx,edi (port) */
-    0x83,0xfb,0x02,                                 /* cmp ebx,2 */
-    0x73,0x23,                                     /* jae .write (bounds check) */
-    0x48,0x8d,0x05,0xf1,0xa3,0xdb,0x00,           /* lea rax,[rip+0xdba3f1] (base_A) */
-    0x69,0xcb,0x78,0x05,0x00,0x00,                 /* imul ecx,ebx,0x578 */
-    0x48,0x8b,0x84,0x08,0x68,0x03,0x00,0x00,       /* mov rax,[rax+rcx+0x368] (table_entry) */
-    0x48,0x85,0xc0,                                 /* test rax,rax */
-    0x74,0x09,                                     /* je .write */
-    0x80,0x78,0x04,0x8f,                           /* cmp byte ptr [rax+4],0x8f */
-    0x75,0x03,                                     /* jne .write */
-    0x83,0xce,0x01,                                 /* or esi,1 (force V+) */
-    /* .write: */
-    0x48,0x8b,0x05,0x86,0x17,0xf7,0x01,           /* mov rax,[rip+0x1f71786] (mmio_base) */
-    0xc1,0xe3,0x07,                                 /* shl ebx,7 */
-    0x81,0xe6,0xff,0x7f,0x00,0x00,                 /* and esi,0x7fff */
-    0x81,0xc3,0x26,0x50,0x00,0x00,                 /* add ebx,0x5026 */
-    0x48,0x63,0xcb,                                 /* movsxd rcx,ebx */
-    0x89,0x34,0x88,                                 /* mov [rax+rcx*4],esi */
-    0x5b,                                           /* pop rbx */
-    0xc3                                            /* ret */
-};
-
-static const kpatch_rva_def_t g_pol_patches[] = {
-    { "POL.V2h_vsync_handler", 0x00CB39B0ULL, pol_v2h_orig, pol_v2h_patch, 73 },
-    { "POL.V1_vsync_entry",    0x00A56F40ULL, pol_v1_orig,  pol_v1_patch,  34 },
-};
-#define N_POL_PATCHES (int)(sizeof(g_pol_patches) / sizeof(g_pol_patches[0]))
-
-static int phase1d_polarity(void) {
+static int phase1d_polarity(const struct fw_patch_profile *prof) {
     int failures = 0;
     int mismatches = 0;
     int applied = 0;
+    int n = prof->n_pol_patches;
+    if (!prof->pol_patches || n <= 0) {
+        out("phase1d: no patch sites in profile\n");
+        return -1;
+    }
 
     out("=== PHASE 1d: V_SYNC polarity (+V, reg 0x5026) ===\n");
-    for (int i = 0; i < N_POL_PATCHES; i++) {
-        const kpatch_rva_def_t *p = &g_pol_patches[i];
+    for (int i = 0; i < n; i++) {
+        const struct fw_patch_site *p = &prof->pol_patches[i];
         uint64_t va = g_ktext + p->rva;
         uint8_t cur[80];
         char hs[176];
@@ -750,43 +663,41 @@ static int phase2_edid_tmds(void) {
     return 0;
 }
 
-/* Phase 3: skip the bandwidth block that rejects 1440p75/80 (0x802a0012). */
-static const uint8_t av_bw_orig[7] = {
-    0x49, 0x8d, 0xbf, 0x84, 0x00, 0x00, 0x00 /* lea rdi,[r15+0x84] */
-};
-static const uint8_t av_bw_new[7] = {
-    0xe9, 0xc4, 0x01, 0x00, 0x00, 0x90, 0x90 /* jmp 0x45a92e; nop; nop */
-};
-#define AV_BW_VA 0x45A765ULL
-
-static int phase3_bw_bypass(void) {
+/* Phase 3: skip the bandwidth block for high-refresh modes (0x802a0012). */
+static int phase3_bw_bypass(const struct fw_patch_profile *prof) {
     uint8_t cur[16];
     char hs[32];
     int rc;
-    out("=== PHASE 3: AvControl bw_bypass @ 0x%llx ===\n", (unsigned long long)AV_BW_VA);
+    uint64_t va = prof->av_bw_va;
+    int len = prof->av_bw_len;
+    if (!prof->av_bw_orig || !prof->av_bw_new || len <= 0 || len > (int)sizeof cur) {
+        out("bw_bypass: bad profile site\n");
+        return -1;
+    }
+    out("=== PHASE 3: AvControl bw_bypass @ 0x%llx ===\n", (unsigned long long)va);
 
-    rc = read_user_range(g_av_cr3, AV_BW_VA, cur, (int)sizeof(av_bw_orig));
+    rc = read_user_range(g_av_cr3, va, cur, len);
     if (rc != 0) { out("bw_bypass read FAIL rc=%d\n", rc); return -1; }
-    hexstr(cur, (int)sizeof(av_bw_orig), hs, sizeof(hs));
+    hexstr(cur, len, hs, sizeof(hs));
     out("bw_bypass cur=%s\n", hs);
 
-    if (memcmp(cur, av_bw_new, sizeof(av_bw_new)) == 0) {
+    if (memcmp(cur, prof->av_bw_new, (size_t)len) == 0) {
         out("bw_bypass already patched\n");
         return 0;
     }
-    if (memcmp(cur, av_bw_orig, sizeof(av_bw_orig)) != 0) {
+    if (memcmp(cur, prof->av_bw_orig, (size_t)len) != 0) {
         out("bw_bypass MISMATCH (not orig, not patched)\n");
         return -2;
     }
-    rc = write_user_range("bw_bypass", g_av_cr3, AV_BW_VA, av_bw_new, (int)sizeof(av_bw_new));
+    rc = write_user_range("bw_bypass", g_av_cr3, va, prof->av_bw_new, len);
     if (rc != 0) { out("bw_bypass write FAIL rc=%d\n", rc); return -3; }
     memset(cur, 0, sizeof(cur));
-    if (read_user_range(g_av_cr3, AV_BW_VA, cur, (int)sizeof(av_bw_new)) != 0 ||
-        memcmp(cur, av_bw_new, sizeof(av_bw_new)) != 0) {
+    if (read_user_range(g_av_cr3, va, cur, len) != 0 ||
+        memcmp(cur, prof->av_bw_new, (size_t)len) != 0) {
         out("bw_bypass readback FAIL\n");
         return -4;
     }
-    hexstr(cur, (int)sizeof(av_bw_new), hs, sizeof(hs));
+    hexstr(cur, len, hs, sizeof(hs));
     out("bw_bypass patched readback=%s\n", hs);
     return 0;
 }
@@ -919,12 +830,12 @@ static int mkdir_p(const char *path, mode_t mode) {
 static int write_file_if_missing(const char *path, const void *buf, size_t len) {
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (fd < 0) {
-        if (errno == EEXIST) return 0; /* already there */
+        if (errno == EEXIST) return 0;
         return -1;
     }
     if (write(fd, buf, len) != (ssize_t)len) { close(fd); return -2; }
     close(fd);
-    return 1; /* created */
+    return 1;
 }
 
 static void phase5_install_shortcut(void) {
@@ -950,7 +861,6 @@ static void phase5_install_shortcut(void) {
 
     rc = sceUserServiceInitialize(&prio);
     out("shortcut: sceUserServiceInitialize(prio=%d) rc=0x%x\n", prio, rc);
-    /* not fatal per investigation */
 
     rc = sceAppInstUtilInitialize();
     out("shortcut: sceAppInstUtilInitialize rc=0x%x\n", rc);
@@ -967,20 +877,28 @@ static void phase5_install_shortcut(void) {
 }
 
 int videomode_run_fixes(void) {
+    const struct fw_patch_profile *prof;
     pid_t pid = 0;
     char name[64] = {0};
     int rc, overall = 0;
 
-    kernel_set_ucred_authid(getpid(), 0x4801000000000013ULL);
+    prof = patch_profile();
+    if (prof) kernel_set_ucred_authid(getpid(), prof->authid);
     kernel_set_proc_rootdir(getpid(), kernel_get_root_vnode());
 
     g_log = open(LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    out("videomode: fixes start (10.40)\n");
+    out("videomode: fixes start fw=0x%08x\n", kernel_get_fw_version());
 
     g_ktext = (uint64_t)KERNEL_ADDRESS_TEXT_BASE;
     out("ktext=0x%llx\n", (unsigned long long)g_ktext);
 
-    rc = discover_dmap(&g_dmap, &g_kcr3);
+    if (!prof) {
+        out("videomode: no firmware profile for fw=0x%08x, skip kernel/AvControl patches\n",
+            kernel_get_fw_version());
+        goto shortcut;
+    }
+
+    rc = discover_dmap(prof, &g_dmap, &g_kcr3);
     out("discover_dmap rc=%d dmap=0x%llx kcr3=0x%llx\n", rc,
         (unsigned long long)g_dmap, (unsigned long long)g_kcr3);
     if (rc != 0) {
@@ -1008,26 +926,25 @@ int videomode_run_fixes(void) {
     }
 
     /* Phase 1: kernel c123b (idempotent, verified) */
-    rc = phase1_c123b();
+    rc = phase1_c123b(prof);
     if (rc != 0) {
         out("phase1 WARN rc=%d (continuing)\n", rc);
         overall = rc;
     }
 
     /* Phase 1d: V_SYNC polarity (idempotent, verified) */
-    rc = phase1d_polarity();
+    rc = phase1d_polarity(prof);
     if (rc != 0) {
         out("phase1d WARN rc=%d (continuing)\n", rc);
         overall = overall ? overall : rc;
     }
 
-    /* Find AvControl */
-    if (find_avcontrol(&pid, name, sizeof(name)) != 0) {
+    if (find_avcontrol(prof, &pid, name, sizeof(name)) != 0) {
         out("fixes: find_avcontrol FAIL (skip edid/bw_bypass)\n");
         goto shortcut;
     }
     out("avcontrol pid=%d name=%s\n", (int)pid, name);
-    rc = proc_cr3(pid, &g_av_cr3);
+    rc = proc_cr3(prof, pid, &g_av_cr3);
     out("proc_cr3 rc=%d av_cr3=0x%llx\n", rc, (unsigned long long)g_av_cr3);
     if (rc != 0 || !g_av_cr3) {
         out("fixes: proc_cr3 FAIL (skip edid/bw_bypass)\n");
@@ -1039,14 +956,13 @@ int videomode_run_fixes(void) {
     if (rc != 0) out("phase2 WARN rc=%d\n", rc);
 
     /* Phase 3: bw_bypass (critical for 1440p>60, idempotent) */
-    rc = phase3_bw_bypass();
+    rc = phase3_bw_bypass(prof);
     if (rc != 0) {
         out("phase3 WARN rc=%d\n", rc);
         overall = overall ? overall : rc;
     }
 
 shortcut:
-    /* Best-effort: install/update Home shortcut */
     phase5_install_shortcut();
 
 done:

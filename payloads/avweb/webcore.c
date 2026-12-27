@@ -22,10 +22,8 @@
 
 static int g_log = -1;
 static int g_srv = -1;
-static volatile sig_atomic_t g_stop;
 static const char *g_log_path;
 
-/* page.c: locale-aware page, rendered once at startup (no per-request alloc). */
 void avweb_page_init(void);
 const char *avweb_page(size_t *len);
 const char *avweb_lang_code(void);
@@ -80,7 +78,6 @@ static int read_line(int fd, char *buf, int cap) {
     return n;
 }
 
-/* Minimal decode: '+' -> space, %20 -> space (and other %HH). */
 static void url_decode_min(char *s) {
     char *o = s;
     for (char *p = s; *p; p++) {
@@ -114,9 +111,11 @@ static int proxy_cmd(const char *cmd, char *out, size_t cap) {
         snprintf(out, cap, "ERR connect: socket errno=%d\n", errno);
         return -1;
     }
-    tv.tv_sec = 1;
+    /* Worst-case daemon reply: busy wait (8 s) + failed apply/rollback (~32 s). */
+    tv.tv_sec = 50;
     tv.tv_usec = 0;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    tv.tv_sec = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
@@ -176,7 +175,6 @@ static void handle_client(int cfd) {
     if (read_line(cfd, line, sizeof line) <= 0) { close(cfd); return; }
     wlog("REQ: %s\n", line);
 
-    /* Parse: GET <path> HTTP/... */
     if (strncmp(line, "GET ", 4) != 0) {
         http_text(cfd, "ERR method\n");
         close(cfd);
@@ -235,21 +233,6 @@ static void *client_thread(void *p) {
     return 0;
 }
 
-static void on_term(int sig) {
-    (void)sig;
-    g_stop = 1;
-}
-
-static void install_signals(void) {
-    struct sigaction sa_term;
-    signal(SIGPIPE, SIG_IGN);
-    memset(&sa_term, 0, sizeof sa_term);
-    sa_term.sa_handler = on_term;
-    sigemptyset(&sa_term.sa_mask);
-    (void)sigaction(SIGTERM, &sa_term, 0);
-    (void)sigaction(SIGINT, &sa_term, 0);
-}
-
 static int avweb_serve_loop(void) {
     struct sockaddr_in sa;
     int one = 1;
@@ -280,7 +263,7 @@ static int avweb_serve_loop(void) {
 
     wlog("avweb: listen %d\n", PORT);
 
-    while (!g_stop) {
+    for (;;) {
         int c = accept(g_srv, 0, 0);
         if (c < 0) {
             if (errno == EINTR) continue;
@@ -305,12 +288,6 @@ static int avweb_serve_loop(void) {
     if (g_srv >= 0) { close(g_srv); g_srv = -1; }
     if (g_log >= 0) { close(g_log); g_log = -1; }
     return 0;
-}
-
-int avweb_serve(const char *log_path) {
-    g_log_path = log_path;
-    install_signals();
-    return avweb_serve_loop();
 }
 
 static void *serve_thread(void *arg) {

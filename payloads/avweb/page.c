@@ -1,5 +1,4 @@
-/* avweb page: the UI as HTML, rendered once at start in the console language
- * (sceSystemServiceParamGetInt(1): 8 = ru, everything else = en). */
+/* avweb page: the UI as HTML, rendered once at start in the console language (param 1: 8 = ru, else en). */
 #include <stddef.h>
 #include <string.h>
 
@@ -24,7 +23,7 @@ static void cat(struct sb *b, const char *s) {
 struct lang {
     const char *html_lang;
     const char *loading, *offline, *unknown, *no_modes;
-    const char *hz, *apply;
+    const char *hz, *apply, *force_q;
     const char *autoload;
     const char *rb_head, *rb_back, *rb_keep, *sec;
     const char *t_applied, *t_applying, *t_fail, *t_fields, *t_kept;
@@ -35,7 +34,7 @@ struct lang {
 static const struct lang L_RU = {
     "ru",
     "Загрузка…", "нет связи", "неизвестно", "Монитор не сообщил режимы",
-    "Гц", "Применить",
+    "Гц", "Применить", "Применить принудительно, игнорируя ограничения EDID/TMDS?",
     "Автозапуск",
     "Откат через", "Вернуть назад", "Оставить", "с",
     "Применено", "Применяю…", "Не применилось", "Заполни все поля", "Режим оставлен",
@@ -47,7 +46,7 @@ static const struct lang L_RU = {
 static const struct lang L_EN = {
     "en",
     "Loading…", "offline", "unknown", "The monitor reported no modes",
-    "Hz", "Apply",
+    "Hz", "Apply", "Force apply, ignoring EDID/TMDS limits?",
     "Autostart",
     "Reverting in", "Revert", "Keep", "s",
     "Applied", "Applying…", "Not applied", "Fill in all fields", "Mode kept",
@@ -64,6 +63,7 @@ static void push_head(struct sb *b, const struct lang *t) {
     cat(b, "<!doctype html><html lang=\"");
     cat(b, t->html_lang);
     cat(b, "\"><head><meta charset=\"utf-8\">"
+           "<link rel=\"icon\" type=\"image/png\" href=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAIAAAB7GkOtAAAFQUlEQVR42u3cQYorIRSG0d+mEMT9L1UER9lAJqEriYZzhm94y+tX9QKdAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDrihEcZ8xlCOypt2oIAoB7HyVAAHDvowQIAK5+ZIB9/BmB2x+cZ18AWBXwKeALALc/OOECgN0A51wAsBXgtAsA9gGceQHAJoCTLwDYAXD+BQAAAcDrD9gCAcC5B7sgAAAIgFcesBGGIAAACAAAAuBrF+wFAgCAAAAgAL5zwXYgAAAIAAACAIAAAJAklxGcrrdqCMTPtvgCAEAAABAAAAQAAAEAEAAABAAAAQBAAAAQAAAEAAABAEAAABAAAAQAAAEAQAAAEAAABAAAAQBAAAAQAAAEAAABAEAAABAAAAQAAAEAQAAABAAAAQBAAAAQAAAEAAABAEAAABAAAAQAAAEAQAAAEAAABAAAAQBAAAAQAAAEAAABAEAAABAAAAQAAAEAQAAABAAAAQBAAAAQAAAEAAABAEAAABAAAAQAAAEAQAAAEAAABAAAAQBAAAAQAAAEAAABAEAAABAAAAQAAAEAQAAABMAIAAQAAAEAQAAAEAAABAAAAQBAAAAQAAAEAAABAEAAABAAAAQAAAEAQAAAEAAABAAAAQBAAAAQAAAEAAABAEAAAAQAAAEAQAAAEAAABAAAAQBAAAAQAAAEAAABAEAAABAAAAQAAAEAQAAAEAAABAAAAQBAAAAQAAAEAAABAEAAAAQAAAEAQAAAEAAABAAAAQBAAAAQAAAEAAABAEAAANjEZQSnG3MZAuALAAABAEAAABAAAATgS3qrhgC2QwAAEAAABMB3LtgLBAAAAQBAAHztgo1AAAAQAK88YBcQAOcebAECAIAAeP0B5x8BsAPg5CMANgGceQHAPoDTLgDYCnDOBQC7AU74bypGsKcxlyHg6scXgG0B5xlfAD4FwNWPACgBuPcRACUA9z4CAO9ppKuN+BEYAAEAQAAg/icaBAAAAQBAAAAQAAAEAAABAEAAABAAAAQAAAEAQAAAEAAABAAAAQBAAAAQAAABMAIAAQBAAAAQAAAEAAABAEAAABAAAAQAAAEAQAAAEAAABAAAAQBAAAAQAAAEAAABAOAfLiPgdmOup//eWzUc02MfxQj4wOXFXWQAAcDVLwMQvwHg9jdwEABcRsYOAoBryPBBAHABeQQgAAAIAN49PQgEAAABAG+dHgcCAIAAACAAAAgAAAIAgAAAIAAACADx9+jxOBAAAAQAb514EAgAAAKAd088AgQAFxCGjwDgGsLYEQBcRgZu4NygGAHxh+ld/QgAyICrHwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADgTA8r4qP1Bf/MuQAAAABJRU5ErkJggg==\">"
            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
            "<meta name=\"color-scheme\" content=\"dark\">"
            "<meta name=\"theme-color\" content=\"#0b0d12\">"
@@ -174,6 +174,8 @@ static void push_script(struct sb *b, const struct lang *t) {
     cat(b, t->offline);
     cat(b, "',hz:'");
     cat(b, t->hz);
+    cat(b, "',forceQ:'");
+    cat(b, t->force_q);
     cat(b, "',err:{E_BUSY:'");
     cat(b, t->e_busy);
     cat(b, "',E_TMDS:'");
@@ -195,39 +197,47 @@ static void push_script(struct sb *b, const struct lang *t) {
     cat(b, "'}};"
            "function $(i){return document.getElementById(i)}"
            "function say(text,cls){var m=$('msg');m.textContent=text;m.className='msg'+(cls?' '+cls:'');}"
-           "function parseKV(s){var o={};(s||'').split(/[ \\t\\r\\n]+/).forEach(function(p){var i=p.indexOf('=');"
-           "if(i>0)o[p.slice(0,i)]=p.slice(i+1)});return o}"
+           "function parseKV(s){var o={},m,re=/(\\w+)=([^\\n]*?)(?=\\s+\\w+=|$)/g;"
+           "while((m=re.exec(s||'')))o[m[1]]=m[2].trim();return o}"
            "async function api(cmd){var r=await fetch('/api?cmd='+encodeURIComponent(cmd));return await r.text()}"
            "function fmtHz(v){var n=parseFloat(v);if(isNaN(n))return String(v);var r=Math.round(n*100)/100;"
            "var s=String(r);if(s.indexOf('.')>=0)s=s.replace(/0+$/,'').replace(/\\.$/,'');return s}"
            "function parseSpec(spec){var m=(spec||'').match(/(\\d+)x(\\d+)@([0-9.]+)/);"
            "if(!m)return null;return {w:+m[1],h:+m[2],hz:+m[3]}}"
+           "function statusSpec(o){if(!o)return '';var s=String(o.live||'').trim();"
+           "if(parseSpec(s))return s;var w=parseInt(o.w),h=parseInt(o.h),hz=parseFloat(o.refresh);"
+           "if(w>0&&h>0&&!isNaN(hz)&&hz>0)return w+'x'+h+'@'+fmtHz(hz)+' force';"
+           "s=String(o.spec||'').trim();return parseSpec(s)?s:''}"
            "var lastStatus=null,applying=false,rbTimer=null,rbLeft=0,rbPrev='',listItems=[];"
            "function curItem(){for(var i=0;i<listItems.length;i++)if(listItems[i].cur)return listItems[i];return null}"
-           "function renderNow(){var o=lastStatus,p=parseSpec(o&&o.spec),it=curItem();"
-           "var hz=o?parseFloat(o.refresh):NaN;if(isNaN(hz)&&p)hz=p.hz;"
-           "var w=it?it.w:(p?p.w:0),h=it?it.h:(p?p.h:0);"
+           "function renderNow(){var o=lastStatus,p=parseSpec(statusSpec(o)),it=curItem();"
+           "var lp=o&&parseSpec(o.live),hz=lp?lp.hz:(o?parseFloat(o.refresh):NaN);"
+           "if(isNaN(hz)&&p)hz=p.hz;"
+           "var w=p?p.w:(it?it.w:0),h=p?p.h:(it?it.h:0);"
            "$('now').textContent=(w&&h)?w+' × '+h:T.unknown;"
            "$('hz').textContent=(w&&h&&!isNaN(hz))?fmtHz(hz)+' '+T.hz:'';}"
            "function renderStatus(text){var o=parseKV(text||'');"
-           "var ch=!lastStatus||lastStatus.mode!==o.mode||lastStatus.refresh!==o.refresh;"
+           "var ch=!lastStatus||lastStatus.mode!==o.mode||lastStatus.refresh!==o.refresh||"
+           "lastStatus.w!==o.w||lastStatus.h!==o.h;"
            "lastStatus=o;renderNow();if(ch)loadList();return o;}"
            "function offline(){lastStatus=null;$('now').textContent=T.offline;$('hz').textContent='';return null}"
            "async function refreshStatus(){try{return renderStatus(await api('status'))}catch(e){return offline()}}"
            "function classify(t){t=t||'';if(/FAIL|E_APPLY|ERR/.test(t))return 'bad';"
            "if(/RESULT PASS|\\bOK\\b/.test(t))return 'ok';if(/\\bACK\\b/.test(t))return 'warn';return 'muted';}"
-           "function failText(t){var m=(t||'').match(/E_[A-Z_]+/);var c=m&&T.err[m[0]];"
-           "return T.fail+(c?' · '+c:'')}"
-           "function modeMatchesHeight(mode,h){if(!mode)return true;var m=mode.toLowerCase();"
-           "if(h===1440)return m==='0x43'||m==='0x44';if(h===1080)return m==='0x08'||m==='0x09';"
-           "if(h===720)return m==='0x02';return true}"
-           "function specMatchesStatus(spec,o){if(!o)return false;var want=parseSpec(spec);if(!want)return false;"
+           "function failText(t){t=t||'';var m=t.match(/E_[A-Z_]+/);"
+           "if(!m){var r=t.match(/reason=([a-z_-]+)/i);var mp={tmds:'E_TMDS','not-advertised':'E_NOT_ADVERTISED',"
+           "'not_advertised':'E_NOT_ADVERTISED',unsupported:'E_UNSUPPORTED',edid:'E_EDID','edid-tmds':'E_EDID',"
+           "busy:'E_BUSY',arg:'E_ARG',persist:'E_PERSIST',apply:'E_APPLY',kernel:'E_KERNEL'};"
+           "if(r&&mp[r[1].toLowerCase()])m=[mp[r[1].toLowerCase()]]}"
+           "var c=m&&T.err[m[0]];return T.fail+(c?' · '+c:'')}"
+           "function specMatchesStatus(spec,o){if(!o||String(o.applying||'')==='1')return false;"
+           "var want=parseSpec(spec);if(!want)return false;"
            "var rh=parseFloat(o.refresh);if(isNaN(rh)||Math.abs(rh-want.hz)>0.1)return false;"
-           "return modeMatchesHeight(o.mode,want.h)}"
-           "function safeFallback(o){var h=0,p=o&&parseSpec(o.spec);if(p)h=p.h;"
-           "if(h>0&&h<=1080)return '1920x1080@60';return '2560x1440@60'}"
-           "function specFromStatus(o){if(!o)return '';var p=parseSpec(o.spec);"
-           "if(p)return p.w+'x'+p.h+'@'+fmtHz(p.hz);return ''}"
+           "var ow=parseInt(o.w),oh=parseInt(o.h);"
+           "return (!(ow>0)||ow===want.w)&&(!(oh>0)||oh===want.h)}"
+           "function safeFallback(o){var s=statusSpec(o);if(s)return s;var it=curItem();"
+           "if(it&&it.w&&it.h&&it.hz)return it.w+'x'+it.h+'@'+fmtHz(it.hz)+' force';"
+           "return '1920x1080@60'}"
            "function hideRollback(){if(rbTimer){clearInterval(rbTimer);rbTimer=null}rbLeft=0;rbPrev='';"
            "$('rb').className='modal'}"
            "function armRollback(prev,applied){if(!prev||prev===applied)return;rbPrev=prev;rbLeft=15;"
@@ -240,8 +250,10 @@ static void push_script(struct sb *b, const struct lang *t) {
            "async function applySpec(spec,opts){"
            "if(applying)return;opts=opts||{};var arm=opts.armRollback!==false;applying=true;hideRollback();"
            "try{var prev='';if(arm){var cur=null;try{cur=await refreshStatus()}catch(e){cur=lastStatus}"
-           "prev=specFromStatus(cur)||specFromStatus(lastStatus);if(!prev)prev=safeFallback(cur||lastStatus)}"
-           "say(T.applying);var text='';try{text=await api('apply '+spec+' force'+(arm?'':' noarm'))}"
+           "prev=statusSpec(cur)||statusSpec(lastStatus);if(!prev)prev=safeFallback(cur||lastStatus)}"
+           "say(T.applying);var text='';var cmd=spec;"
+           "if(opts.force&&!/ force\\b/.test(cmd))cmd+=' force';"
+           "try{text=await api('apply '+cmd+(arm?'':' noarm'))}"
            "catch(e){say(T.fail,'bad');return}"
            "if(classify(text)==='bad'){say(failText(text),'bad');await refreshStatus();await loadList();return}"
            "var deadline=Date.now()+30000;"
@@ -253,11 +265,13 @@ static void push_script(struct sb *b, const struct lang *t) {
            "await refreshStatus();await loadList();say(failText(text),'bad')"
            "}finally{applying=false}}"
            "function applyManual(){var w=$('w').value.trim(),h=$('h').value.trim(),hz=$('hzi').value.trim();"
-           "if(!w||!h||!hz){say(T.fields,'bad');return}applySpec(w+'x'+h+'@'+hz)}"
+           "if(!w||!h||!hz){say(T.fields,'bad');return}"
+           "var spec=w+'x'+h+'@'+hz;applySpec(spec,{force:confirm(T.forceQ)})}"
            "function renderList(text){var box=$('list');box.innerHTML='';var items=[];"
            "(text||'').split(/\\r?\\n/).forEach(function(line){line=line.trim();"
            "if(!line||line==='OK'||line.indexOf('COUNT ')===0||line.indexOf('ERR')===0)return;"
-           "var p=line.split('|');if(p.length<4)return;items.push({spec:p[0],cur:p[3].trim()==='*'})});"
+           "var p=line.split('|');if(p.length<4)return;"
+           "items.push({spec:p[0],kind:p[1].trim(),cur:p[3].trim()==='*'})});"
            "items.forEach(function(it){var p=parseSpec(it.spec);"
            "it.w=p?p.w:0;it.h=p?p.h:0;it.hz=p?p.hz:0});"
            "items.sort(function(a,b){if(a.h!==b.h)return b.h-a.h;if(a.w!==b.w)return b.w-a.w;return b.hz-a.hz});"
@@ -267,7 +281,7 @@ static void push_script(struct sb *b, const struct lang *t) {
            "b.className='row'+(it.cur?' cur':'');"
            "b.innerHTML='<span class=\"r\">'+(it.w?it.w+' × '+it.h:it.spec)+'</span>'+"
            "'<span class=\"z\">'+(it.w?fmtHz(it.hz)+' '+T.hz:'')+'</span><i class=\"dot\"></i>';"
-           "b.onclick=function(){applySpec(it.spec)};box.appendChild(b)})}"
+           "b.onclick=function(){applySpec(it.spec,{force:it.kind==='force'})};box.appendChild(b)})}"
            "async function loadList(){try{renderList(await api('list'))}"
            "catch(e){$('list').innerHTML='<div class=\"empty\">'+T.offline+'</div>'}}"
            "async function loadAutoload(){var b=$('al');try{var t=await api('autoload status');"
